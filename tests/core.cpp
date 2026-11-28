@@ -131,4 +131,20 @@ int main() {
     expect(decode(encode(bounds)).columns==bounds.columns,"int64边界往返失败");
     bounds.columns["time"]={INT64_MIN,INT64_MAX};
     expect(decode(encode(bounds)).columns==bounds.columns,"时间差分溢出未回退直接编码");
+
+    // 验证 MKP 头部内置字典压缩以及对旧版明文 JSON 头的兼容性
+    const auto fresh_block=encode(day);
+    uint32_t compressed_hlen=0;
+    for (unsigned i=0;i<4;++i) compressed_hlen|=uint32_t(fresh_block[8+i])<<(8*i);
+    expect(compressed_hlen>=4 && fresh_block[12]==0x28 && fresh_block[13]==0xB5 &&
+           fresh_block[14]==0x2F && fresh_block[15]==0xFD,"新编码 MKP 头部应使用 Zstd 压缩");
+    const std::string plain_json=block_info.dump();
+    expect(compressed_hlen<plain_json.size(),"压缩头部应显著小于明文 JSON");
+    std::vector<uint8_t> legacy(fresh_block.begin(),fresh_block.begin()+8);
+    const uint32_t plain_len=static_cast<uint32_t>(plain_json.size());
+    for (unsigned i=0;i<4;++i) legacy.push_back(uint8_t(plain_len>>(8*i)));
+    legacy.insert(legacy.end(),plain_json.begin(),plain_json.end());
+    legacy.insert(legacy.end(),fresh_block.begin()+12+compressed_hlen,fresh_block.end());
+    expect(info(legacy)==block_info,"旧版明文 JSON 头部解析失败");
+    expect(decode(legacy).columns==expected,"旧版明文 JSON 头部解码数据不一致");
 }

@@ -47,10 +47,11 @@ def test_query_scales_and_empty_schema(tmp_path):
 
     identifier = db.execute("SELECT id FROM __timefile__ WHERE period=1").fetchone()[0]
     volume = tmp_path / "absolute.data"
-    # 将 1.mkp 头部手动改写为存量 decimal 标签后再放入分卷，验证老分卷无缝兼容读取
-    raw_bytes = bytearray((tmp_path / "oi/BTCUSDT/1.mkp").read_bytes())
+    # 将 1.mkp 头部手动改写为存量明文 JSON + decimal 标签后再放入分卷，验证老分卷无缝兼容读取
+    mkp_path = tmp_path / "oi/BTCUSDT/1.mkp"
+    raw_bytes = bytearray(mkp_path.read_bytes())
     hlen = int.from_bytes(raw_bytes[8:12], "little")
-    hjson = json.loads(raw_bytes[12:12 + hlen])
+    hjson = raw.info(mkp_path)
     for col in hjson["columns"]:
         if col["name"] == "value":
             col["type"] = "decimal"

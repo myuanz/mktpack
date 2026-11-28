@@ -1,4 +1,5 @@
 #include "column_codec.hpp"
+#include "header_dict.hpp"
 #include <zstd.h>
 #include <algorithm>
 #include <bit>
@@ -166,21 +167,86 @@ Bytes load(const std::filesystem::path& path) {
 }
 
 const std::string magic("MKP\r\n\x1a\n\0",8);
+
+bool is_zstd_frame(ByteSpan region) {
+    return region.size()>=4 && region[0]==0x28 && region[1]==0xB5 && region[2]==0x2F && region[3]==0xFD;
+}
+
+const ZSTD_CDict* latest_header_cdict() {
+    struct FreeCDict { void operator()(ZSTD_CDict* d) const { ZSTD_freeCDict(d); } };
+    static const std::unique_ptr<ZSTD_CDict,FreeCDict> dict([] {
+        const auto raw=kHeaderDicts.back();
+        return ZSTD_createCDict(raw.data(),raw.size(),6);
+    }());
+    check(bool(dict),"无法初始化 MKP 头部压缩字典");
+    return dict.get();
+}
+
+const ZSTD_DDict* header_ddict(unsigned dict_id) {
+    if (dict_id==0 || dict_id>=kHeaderDicts.size() || kHeaderDicts[dict_id].empty())
+        throw std::runtime_error("不支持的 MKP 头部字典 ID："+std::to_string(dict_id)+"，请升级 mktpack");
+    struct FreeDDict { void operator()(ZSTD_DDict* d) const { ZSTD_freeDDict(d); } };
+    using Table=std::array<std::unique_ptr<ZSTD_DDict,FreeDDict>,kHeaderDicts.size()>;
+    static const Table ddicts=[] {
+        Table table;
+        for (size_t i=1;i<kHeaderDicts.size();++i) {
+            if (!kHeaderDicts[i].empty())
+                table[i].reset(ZSTD_createDDict(kHeaderDicts[i].data(),kHeaderDicts[i].size()));
+        }
+        return table;
+    }();
+    check(bool(ddicts[dict_id]),"无法初始化 MKP 头部解压字典");
+    return ddicts[dict_id].get();
+}
+
+Bytes compress_header(const std::string& text) {
+    struct FreeCCtx { void operator()(ZSTD_CCtx* c) const { ZSTD_freeCCtx(c); } };
+    thread_local std::unique_ptr<ZSTD_CCtx,FreeCCtx> cctx(ZSTD_createCCtx());
+    check(bool(cctx),"无法创建压缩上下文");
+    Bytes compressed(ZSTD_compressBound(text.size()));
+    const auto size=ZSTD_compress_usingCDict(
+        cctx.get(),compressed.data(),compressed.size(),text.data(),text.size(),latest_header_cdict());
+    check(!ZSTD_isError(size),"头部压缩失败");
+    if (size<text.size()) {
+        compressed.resize(size);
+        return compressed;
+    }
+    return Bytes(text.begin(),text.end());
+}
+
+Json parse_header_region(ByteSpan region) {
+    if (!is_zstd_frame(region)) return Json::parse(region.begin(),region.end());
+    const auto raw_size=ZSTD_getFrameContentSize(region.data(),region.size());
+    check(raw_size!=ZSTD_CONTENTSIZE_ERROR && raw_size!=ZSTD_CONTENTSIZE_UNKNOWN && raw_size<=64ULL*1024*1024,
+          "MKP 压缩头部长度无效");
+    const unsigned dict_id=ZSTD_getDictID_fromFrame(region.data(),region.size());
+    struct FreeDCtx { void operator()(ZSTD_DCtx* d) const { ZSTD_freeDCtx(d); } };
+    thread_local std::unique_ptr<ZSTD_DCtx,FreeDCtx> dctx(ZSTD_createDCtx());
+    check(bool(dctx),"无法创建解压上下文");
+    std::string text(static_cast<size_t>(raw_size),'\0');
+    const size_t actual=dict_id==0
+        ? ZSTD_decompressDCtx(dctx.get(),text.data(),text.size(),region.data(),region.size())
+        : ZSTD_decompress_usingDDict(dctx.get(),text.data(),text.size(),region.data(),region.size(),header_ddict(dict_id));
+    check(!ZSTD_isError(actual) && actual==text.size(),"头部解压失败");
+    return Json::parse(text);
+}
+
 std::pair<Json,size_t> header(ByteSpan bytes) {
     check(bytes.size()>=12 && std::equal(magic.begin(),magic.end(),bytes.begin()),"文件标识错误");
     uint32_t size=0;
     for (int i=0;i<4;++i) size|=uint32_t(bytes[8+i])<<(8*i);
     check(size<=bytes.size()-12,"头部截断");
-    auto description=Json::parse(bytes.begin()+12,bytes.begin()+12+size);
+    auto description=parse_header_region(bytes.subspan(12,size));
     check(description.at("version")==1,"格式版本错误");
     return {description,12+size};
 }
 Bytes assemble(const Json& header,const std::vector<Bytes>& payload) {
     const std::string text=header.dump();
+    const Bytes encoded_header=compress_header(text);
     Bytes output(magic.begin(),magic.end());
-    const uint32_t length=text.size();
+    const uint32_t length=static_cast<uint32_t>(encoded_header.size());
     for (int i=0;i<4;++i) output.push_back(length>>(i*8));
-    output.insert(output.end(),text.begin(),text.end());
+    output.insert(output.end(),encoded_header.begin(),encoded_header.end());
     for (const auto& bytes:payload) output.insert(output.end(),bytes.begin(),bytes.end());
     return output;
 }

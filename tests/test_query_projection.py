@@ -1,7 +1,7 @@
-import json
 import struct
 
 import mktpack
+from mktpack import raw
 import pyarrow as pa
 import pytest
 from test_package import source, add_file
@@ -35,7 +35,7 @@ def test_projection_skips_unrequested_zstd_frame(source):
     }, lossy=True)
     data = bytearray(path.read_bytes())
     length, = struct.unpack_from('<I', data, 8)
-    header = json.loads(data[12:12+length])
+    header = raw.info(path)
     offset = 12+length
     for col in header['columns']:
         if col['name'] == 'unused':
