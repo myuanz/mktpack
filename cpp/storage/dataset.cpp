@@ -2,11 +2,16 @@
 #include "result.hpp"
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <thread>
-#include <unordered_map>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
 
 namespace mktpack {
 using namespace storage;
@@ -244,29 +249,179 @@ std::vector<Entry> select_entries(Database& database, const std::string& group,
     return entries;
 }
 
+// 常驻读线程池，避免每次查询重复创建与销毁大量系统线程。
+class ReadPool {
+    std::mutex mu_;
+    std::condition_variable cv_work_, cv_done_;
+    std::vector<std::thread> workers_;
+    std::function<void()>* task_ = nullptr;
+    uint64_t epoch_ = 0;
+    size_t target_workers_ = 0;
+    size_t remaining_ = 0;
+    bool stop_ = false;
+    std::atomic_flag busy_ = ATOMIC_FLAG_INIT;
+
+    void worker_loop(size_t worker_id) {
+        uint64_t seen = 0;
+        while (true) {
+            std::function<void()>* fn = nullptr;
+            {
+                std::unique_lock lock(mu_);
+                cv_work_.wait(lock, [&] { return stop_ || epoch_ != seen; });
+                if (stop_) return;
+                seen = epoch_;
+                if (worker_id < target_workers_) fn = task_;
+            }
+            if (fn) {
+                (*fn)();
+                std::lock_guard lock(mu_);
+                if (--remaining_ == 0) cv_done_.notify_one();
+            }
+        }
+    }
+public:
+    ReadPool() {
+        const size_t hw = std::max(1u, std::thread::hardware_concurrency());
+        const size_t n = std::min<size_t>(hw, 32);
+        if (n > 1) {
+            workers_.reserve(n - 1);
+            for (size_t i = 0; i < n - 1; ++i)
+                workers_.emplace_back(&ReadPool::worker_loop, this, i);
+        }
+    }
+    ~ReadPool() {
+        {
+            std::lock_guard lock(mu_);
+            stop_ = true;
+        }
+        cv_work_.notify_all();
+        for (auto& w : workers_) w.join();
+    }
+    size_t max_threads() const noexcept { return workers_.size() + 1; }
+
+    void run(size_t n_threads, std::function<void()> fn) {
+        if (n_threads <= 1 || workers_.empty() || busy_.test_and_set(std::memory_order_acquire)) {
+            fn();
+            return;
+        }
+        const size_t helpers = std::min(n_threads - 1, workers_.size());
+        {
+            std::lock_guard lock(mu_);
+            task_ = &fn;
+            target_workers_ = helpers;
+            remaining_ = helpers;
+            ++epoch_;
+        }
+        cv_work_.notify_all();
+        fn();
+        {
+            std::unique_lock lock(mu_);
+            cv_done_.wait(lock, [&] { return remaining_ == 0; });
+            task_ = nullptr;
+            target_workers_ = 0;
+        }
+        busy_.clear(std::memory_order_release);
+    }
+};
+
+ReadPool& read_pool() {
+    static ReadPool pool;
+    return pool;
+}
+
+struct FileIdentity {
+    uint64_t dev, ino, size;
+    int64_t mtime_sec, mtime_nsec;
+    bool operator==(const FileIdentity&) const = default;
+};
+
+std::optional<FileIdentity> file_identity(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    // SQLite 持有的 Windows 文件句柄会阻止替换热卷，查询结束时必须释放。
+    return std::nullopt;
+#else
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return std::nullopt;
+#if defined(__APPLE__)
+    const auto mtime = st.st_mtimespec;
+#else
+    const auto mtime = st.st_mtim;
+#endif
+    return FileIdentity{uint64_t(st.st_dev), uint64_t(st.st_ino), uint64_t(st.st_size),
+                        mtime.tv_sec, mtime.tv_nsec};
+#endif
+}
+
+struct Volume {
+    std::filesystem::path path;
+    std::optional<FileIdentity> id;
+    std::vector<size_t> indices;
+
+    Volume(const std::filesystem::path& root, const std::string& name)
+        : path(root / name), id(file_identity(path)) {}
+};
+
+struct VolumeReader {
+    std::optional<FileIdentity> id;
+    Database db;
+    Statement query;
+
+    explicit VolumeReader(const Volume& v)
+        : id(v.id), db(v.path, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX),
+          query(db, "SELECT bytes FROM blob WHERE id=?") {}
+};
+
+struct VolumeCache {
+    std::optional<VolumeReader> current;
+
+    Statement& get(const Volume& volume) {
+        if (!volume.id) {
+            // 批次按卷排列，同一线程只需保留当前卷。
+            if (!current || current->db.path != volume.path) current.emplace(volume);
+            return current->query;
+        }
+        thread_local std::map<std::filesystem::path, VolumeReader> cache;
+        auto it = cache.find(volume.path);
+        if (it != cache.end()) {
+            if (it->second.id == volume.id) return it->second.query;
+            cache.erase(it);
+        }
+        if (cache.size() == 8) cache.clear();
+        return cache.try_emplace(volume.path, volume).first->second.query;
+    }
+};
+
+// 解码抛出异常时也要结束读事务，避免缓存的连接一直持有读锁。
+struct ResetStatement {
+    sqlite3_stmt* statement;
+    ~ResetStatement() { sqlite3_reset(statement); }
+};
+
 // 按自适应小批次并行读取松散文件或分卷 BLOB 零拷贝视图，并调用 visit(entry_idx, span)。
 template<class Visit>
 void for_each_payload(const std::filesystem::path& root, const std::vector<Entry>& entries,
                       std::span<const size_t> selected, Visit&& visit) {
     if (selected.empty()) return;
-    std::map<std::string, std::vector<size_t>> volume_groups;
+    std::map<std::string, Volume> volumes;
     std::vector<size_t> loose_indices;
     for (size_t idx : selected) {
-        if (entries[idx].volume.empty()) loose_indices.push_back(idx);
-        else volume_groups[entries[idx].volume].push_back(idx);
+        const auto& name = entries[idx].volume;
+        if (name.empty()) loose_indices.push_back(idx);
+        else volumes.try_emplace(name, root, name).first->second.indices.push_back(idx);
     }
 
-    const size_t batch_size = std::clamp<size_t>(selected.size() / 64, 1, 16);
+    const size_t batch_size = std::clamp<size_t>(selected.size() / 64, 1, 8);
     struct Batch {
-        const std::string* volume = nullptr;
+        const Volume* volume = nullptr;
         std::vector<size_t> indices;
     };
     std::vector<Batch> batches;
     batches.reserve((selected.size() + batch_size - 1) / batch_size + loose_indices.size());
-    for (const auto& [vpath, indices] : volume_groups) {
+    for (const auto& [name, volume] : volumes) {
+        const auto& indices = volume.indices;
         for (size_t b = 0; b < indices.size(); b += batch_size) {
             const size_t e = std::min(indices.size(), b + batch_size);
-            batches.push_back({&vpath, std::vector<size_t>(indices.begin() + b, indices.begin() + e)});
+            batches.push_back({&volume, std::vector<size_t>(indices.begin() + b, indices.begin() + e)});
         }
     }
     for (size_t idx : loose_indices) batches.push_back({nullptr, {idx}});
@@ -278,10 +433,7 @@ void for_each_payload(const std::filesystem::path& root, const std::vector<Entry
 
     auto worker_fn = [&] {
         try {
-            std::unordered_map<std::string, std::unique_ptr<Database>> open_volumes;
-            std::unordered_map<int64_t, size_t> id_to_entry;
-            id_to_entry.reserve(batch_size * 2);
-
+            VolumeCache readers;
             for (size_t b_idx = next_batch.fetch_add(1, std::memory_order_relaxed);
                  b_idx < batches.size() && !cancelled.load(std::memory_order_acquire);
                  b_idx = next_batch.fetch_add(1, std::memory_order_relaxed)) {
@@ -292,33 +444,17 @@ void for_each_payload(const std::filesystem::path& root, const std::vector<Entry
                     visit(idx, std::span<const uint8_t>(bytes));
                     continue;
                 }
-                auto& vol = open_volumes[*batch.volume];
-                if (!vol) {
-                    vol = std::make_unique<Database>(root / std::filesystem::path(*batch.volume),
-                                                     SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX);
-                }
-                const auto& pos = batch.indices;
-                id_to_entry.clear();
-                std::string sql = "SELECT id,bytes FROM blob WHERE id IN (";
-                for (size_t k = 0; k < pos.size(); ++k) {
-                    if (k) sql += ',';
-                    sql += '?';
-                    id_to_entry.emplace(entries[pos[k]].id, pos[k]);
-                }
-                sql += ')';
-                Statement q(*vol, sql);
-                for (size_t k = 0; k < pos.size(); ++k) q.integer(int(k + 1), entries[pos[k]].id);
-
-                size_t seen = 0;
-                while (!cancelled.load(std::memory_order_acquire) && q.next()) {
-                    const size_t idx = id_to_entry.at(q.integer(0));
-                    const auto* ptr = static_cast<const uint8_t*>(sqlite3_column_blob(q.statement, 1));
-                    const auto sz = static_cast<size_t>(sqlite3_column_bytes(q.statement, 1));
+                auto& q = readers.get(*batch.volume);
+                for (size_t idx : batch.indices) {
+                    if (cancelled.load(std::memory_order_acquire)) break;
+                    ResetStatement reset{q.statement};
+                    q.integer(1, entries[idx].id);
+                    if (!q.next())
+                        throw std::runtime_error("分卷缺少载荷：" + batch.volume->path.string());
+                    const auto* ptr = static_cast<const uint8_t*>(sqlite3_column_blob(q.statement, 0));
+                    const auto sz = static_cast<size_t>(sqlite3_column_bytes(q.statement, 0));
                     visit(idx, std::span<const uint8_t>(ptr, sz));
-                    ++seen;
                 }
-                if (!cancelled.load(std::memory_order_acquire) && seen != pos.size())
-                    throw std::runtime_error("分卷缺少载荷：" + vol->path.string());
             }
         } catch (...) {
             {
@@ -329,13 +465,9 @@ void for_each_payload(const std::filesystem::path& root, const std::vector<Entry
         }
     };
 
-    const size_t hw = std::max(1u, std::thread::hardware_concurrency());
-    const size_t n_workers = batches.size() <= 1 ? batches.size() : std::min({batches.size(), hw, size_t(64)});
-    std::vector<std::thread> workers;
-    workers.reserve(n_workers > 0 ? n_workers - 1 : 0);
-    for (size_t w = 1; w < n_workers; ++w) workers.emplace_back(worker_fn);
-    worker_fn();
-    for (auto& w : workers) w.join();
+    auto& pool = read_pool();
+    const size_t n_workers = batches.size() <= 1 ? batches.size() : std::min(batches.size(), pool.max_threads());
+    pool.run(n_workers, worker_fn);
     if (first_err) std::rethrow_exception(first_err);
 }
 }

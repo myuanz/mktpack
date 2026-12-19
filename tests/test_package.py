@@ -1,3 +1,4 @@
+from contextlib import closing
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
@@ -6,6 +7,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import sys
 
 import numpy as np
 import pyarrow as pa
@@ -194,6 +196,43 @@ def test_filters_partial_year_precision_and_ordinary(source, tmp_path):
     assert table['value'].type == pa.float64()
     assert mktpack.open(narrow)['kline'].describe()['schema']['value']['scale'] == 3
     assert mktpack.open(narrow)['kline'].read(start='2026-01-01').num_rows == 0
+
+
+def test_read_after_volume_replacement(source, tmp_path):
+    root, _ = source
+    packed = tmp_path / 'packed'
+    run_package(root, packed, groups=['oi'])
+    group = mktpack.open(packed)['oi']
+    assert group.read()['value'].to_pylist() == [12]
+
+    volume = packed / 'mkt.data.1'
+    mkp = root / 'oi/BTCUSDT/2024.mkp'
+    times = raw.read(mkp)['time']
+    raw.write(mkp, pa.table({'time': times, 'value': [Decimal('13')]}), metadata={'group': 'oi', 'symbol': 'BTCUSDT'})
+    run_package(root, tmp_path / 'new', groups=['oi'])
+    replacement = tmp_path / 'new/mkt.data.1'
+    # 同名、同大小、同修改时间，只有文件身份改变。
+    shutil.copystat(volume, replacement)
+    assert replacement.stat().st_size == volume.stat().st_size
+    replacement.replace(volume)
+    assert group.read()['value'].to_pylist() == [13]
+
+
+def test_failed_read_releases_volume_lock(source, tmp_path):
+    root, _ = source
+    packed = tmp_path / 'packed'
+    run_package(root, packed, groups=['oi'])
+    group = mktpack.open(packed)['oi']
+    volume = packed / 'mkt.data.1'
+    with closing(sqlite3.connect(volume)) as db:
+        db.execute("UPDATE blob SET bytes=x'00'")
+        db.commit()
+    with pytest.raises(RuntimeError, match='文件标识错误'):
+        group.read()
+    # POSIX 文件锁按进程持有，需要从另一个进程申请独占锁。
+    subprocess.run([sys.executable, '-c',
+                    'import sqlite3, sys; sqlite3.connect(sys.argv[1], timeout=0).execute("BEGIN EXCLUSIVE")',
+                    str(volume)], check=True)
 
 
 def test_package_reads_interleaved_volumes_with_wal(source, tmp_path):
