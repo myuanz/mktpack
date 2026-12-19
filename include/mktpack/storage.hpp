@@ -6,31 +6,42 @@
 #include <memory>
 #include <optional>
 namespace mktpack {
-// 支持无零初始化预分配的字节缓冲区，避免大结果集在单线程触发全量清零与软缺页。
+// 支持无零初始化预分配与大块复用的字节缓冲区，避免大结果集触发全量清零与频繁内核软缺页。
 class EmptyBuffer {
-    std::unique_ptr<uint8_t[]> data_;
+    uint8_t* data_ = nullptr;
     size_t size_ = 0;
     size_t capacity_ = 0;
+
+    static uint8_t* allocate_block(size_t needed, size_t& granted);
+    static void release_block(uint8_t* ptr, size_t capacity) noexcept;
 
     void grow(size_t needed) {
         size_t next = capacity_ ? capacity_ * 2 : 64;
         if (next < needed) next = needed;
-        auto fresh = std::make_unique_for_overwrite<uint8_t[]>(next);
-        if (size_) std::memcpy(fresh.get(), data_.get(), size_);
-        data_ = std::move(fresh);
-        capacity_ = next;
+        size_t granted = 0;
+        uint8_t* fresh = allocate_block(next, granted);
+        if (size_) std::memcpy(fresh, data_, size_);
+        if (data_) release_block(data_, capacity_);
+        data_ = fresh;
+        capacity_ = granted;
     }
 public:
     EmptyBuffer() = default;
+    ~EmptyBuffer() {
+        if (data_) release_block(data_, capacity_);
+    }
     EmptyBuffer(EmptyBuffer&& other) noexcept
-        : data_(std::move(other.data_)), size_(other.size_), capacity_(other.capacity_) {
+        : data_(other.data_), size_(other.size_), capacity_(other.capacity_) {
+        other.data_ = nullptr;
         other.size_ = other.capacity_ = 0;
     }
     EmptyBuffer& operator=(EmptyBuffer&& other) noexcept {
         if (this != &other) {
-            data_ = std::move(other.data_);
+            if (data_) release_block(data_, capacity_);
+            data_ = other.data_;
             size_ = other.size_;
             capacity_ = other.capacity_;
+            other.data_ = nullptr;
             other.size_ = other.capacity_ = 0;
         }
         return *this;
@@ -38,8 +49,8 @@ public:
     EmptyBuffer(const EmptyBuffer&) = delete;
     EmptyBuffer& operator=(const EmptyBuffer&) = delete;
 
-    uint8_t* data() noexcept { return data_.get(); }
-    const uint8_t* data() const noexcept { return data_.get(); }
+    uint8_t* data() noexcept { return data_; }
+    const uint8_t* data() const noexcept { return data_; }
     size_t size() const noexcept { return size_; }
     bool empty() const noexcept { return size_ == 0; }
     uint8_t& operator[](size_t index) noexcept { return data_[index]; }
@@ -55,7 +66,7 @@ public:
     void resize(size_t size, uint8_t fill = 0) {
         const size_t old = size_;
         resize_for_overwrite(size);
-        if (size > old) std::memset(data_.get() + old, fill, size - old);
+        if (size > old) std::memset(data_ + old, fill, size - old);
     }
     void push_back(uint8_t byte) {
         if (size_ == capacity_) grow(size_ + 1);
@@ -65,7 +76,7 @@ public:
         if (!length) return;
         const size_t offset = size_;
         if (offset + length > capacity_) grow(offset + length);
-        std::memcpy(data_.get() + offset, src, length);
+        std::memcpy(data_ + offset, src, length);
         size_ = offset + length;
     }
 };

@@ -3,8 +3,96 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <set>
 #include <unordered_map>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
+namespace mktpack {
+namespace {
+constexpr size_t kPoolMinBlock = 1ULL * 1024 * 1024;
+constexpr size_t kPoolMaxBytes = 1536ULL * 1024 * 1024;
+constexpr size_t kPoolMaxBlocks = 32;
+
+struct BufferPool {
+    struct Block {
+        uint8_t* ptr;
+        size_t capacity;
+    };
+    std::mutex mu;
+    std::vector<Block> free_list;
+    size_t total_bytes = 0;
+
+    ~BufferPool() {
+        for (const auto& b : free_list) delete[] b.ptr;
+    }
+
+    uint8_t* acquire(size_t needed, size_t& granted) {
+        if (needed >= kPoolMinBlock) {
+            std::lock_guard lock(mu);
+            // 寻找满足容量且不大于 2 倍需求的最佳适配块，避免频繁 mmap/munmap 与软缺页。
+            size_t best = free_list.size();
+            for (size_t i = 0; i < free_list.size(); ++i) {
+                const size_t cap = free_list[i].capacity;
+                if (cap >= needed && cap <= needed * 2) {
+                    if (best == free_list.size() || cap < free_list[best].capacity) best = i;
+                }
+            }
+            if (best != free_list.size()) {
+                uint8_t* ptr = free_list[best].ptr;
+                granted = free_list[best].capacity;
+                total_bytes -= granted;
+                free_list[best] = free_list.back();
+                free_list.pop_back();
+                return ptr;
+            }
+        }
+        granted = needed;
+        uint8_t* ptr = new uint8_t[needed];
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (needed >= 2ULL * 1024 * 1024) {
+            ::madvise(ptr, needed, MADV_HUGEPAGE);
+        }
+#endif
+        return ptr;
+    }
+
+    void release(uint8_t* ptr, size_t capacity) noexcept {
+        if (!ptr) return;
+        if (capacity >= kPoolMinBlock && capacity <= kPoolMaxBytes / 2) {
+            try {
+                std::lock_guard lock(mu);
+                while (!free_list.empty() &&
+                       (total_bytes + capacity > kPoolMaxBytes || free_list.size() >= kPoolMaxBlocks)) {
+                    delete[] free_list.front().ptr;
+                    total_bytes -= free_list.front().capacity;
+                    free_list.erase(free_list.begin());
+                }
+                free_list.push_back({ptr, capacity});
+                total_bytes += capacity;
+                return;
+            } catch (...) {}
+        }
+        delete[] ptr;
+    }
+};
+
+BufferPool& buffer_pool() {
+    static BufferPool pool;
+    return pool;
+}
+} // namespace
+
+uint8_t* EmptyBuffer::allocate_block(size_t needed, size_t& granted) {
+    return buffer_pool().acquire(needed, granted);
+}
+
+void EmptyBuffer::release_block(uint8_t* ptr, size_t capacity) noexcept {
+    buffer_pool().release(ptr, capacity);
+}
+} // namespace mktpack
 
 namespace mktpack::storage {
 namespace {
