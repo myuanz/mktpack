@@ -7,7 +7,7 @@ version = "0.2.1"
 description = "高压缩的金融时序数据格式与读写库"
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "LICENSE-UNICODE"]
 authors = [{ name = "myuanz" }]
 keywords = ["finance", "timeseries", "market-data", "arrow", "quant", "compression"]
 classifiers = [
