@@ -99,7 +99,7 @@ int main() {
     expect(decode(block,{}).columns.empty(),"空投影错误");
     size_t offset=12;
     for (unsigned i=0;i<4;++i) offset+=size_t(block[8+i])<<(8*i);
-    expect(block_info.at("codec")=="predictive","文件头缺少预测编码标签");
+    expect(block_info.at("column_version")==2,"文件头缺少列描述版次");
     for (const auto& d:block_info.at("columns")) {
         expect(!d.contains("codec"),"列描述重复保存预测编码标签");
         if (d.at("name")=="period") expect(d.at("size")==0,"常量不应写入压缩帧");
@@ -118,7 +118,7 @@ int main() {
         sparse.columns["value"].push_back(level);
     }
     const auto rare=encode(sparse);
-    expect(info(rare)["columns"][1]["transform"]=="changes","稀疏变更未压缩");
+    expect(info(rare)["columns"][1]["layout"]=="changes","稀疏变更未压缩");
     expect(decode(rare).columns==sparse.columns,"稀疏变更往返错误");
 
     auto empty=table;

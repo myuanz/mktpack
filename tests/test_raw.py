@@ -86,6 +86,19 @@ def test_schema_rescale(tmp_path):
     assert raw.read(path)["value"][0].as_py() == 12345678901234.12
 
 
+def test_mixed_ohlc_scales(tmp_path):
+    path = tmp_path / "mixed.mkp"
+    table = pa.table({
+        "time": [0, 1], "open": [1, 2], "high": [Decimal("2.5"), Decimal("3.5")],
+        "low": [0, 1], "close": [2, 3], "volume": [3, 7],
+    })
+    raw.write(path, table)
+    restored = raw.read(path)
+    for name in ["open", "high", "low", "close"]:
+        assert restored[name].equals(table[name].cast(pa.float64()))
+    assert restored["volume"].equals(table["volume"])
+
+
 def test_empty_and_int64_bounds(tmp_path):
     path = tmp_path / "bounds.mkp"
     table = pa.table({"time": pa.array([0, 1], type=pa.timestamp("ms", tz="UTC")), "value": pa.array([-(2**63), 2**63-1], type=pa.int64())})

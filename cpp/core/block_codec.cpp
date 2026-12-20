@@ -1,8 +1,6 @@
 #include "column_codec.hpp"
 
 #include <algorithm>
-#include <cmath>
-#include <numeric>
 #include <set>
 
 namespace mktpack::detail {
@@ -10,8 +8,6 @@ namespace {
 using Values=std::vector<int64_t>;
 using Wide=__int128;
 using Names=std::vector<std::string>;
-
-uint64_t magnitude(int64_t v) { return v<0?uint64_t(0)-uint64_t(v):uint64_t(v); }
 
 Wide power10(int scale) {
     Wide value=1;
@@ -95,47 +91,6 @@ Model model_for(const std::string& name,const Json& descriptor,const Columns& co
     return model;
 }
 
-int64_t estimate_multiplier(const Model& model) {
-    std::vector<int64_t> samples;
-    for (size_t i=1;i<model.self->size() && samples.size()<1024;++i) {
-        const auto dv=Wide((*model.volume)[i])-(*model.volume)[i-1];
-        const auto da=Wide((*model.self)[i])-(*model.self)[i-1];
-        const auto price=(*model.price)[i];
-        if (dv<=0 || da<=0 || price<=0) continue;
-        const long double ratio=static_cast<long double>(da)*model.denominator/
-            (static_cast<long double>(dv)*price*model.numerator);
-        const long double rounded=std::round(ratio);
-        if (rounded>=1 && rounded<std::ldexp(1.L,63)) samples.push_back(static_cast<int64_t>(rounded));
-    }
-    if (samples.empty()) return 1;
-    const auto mid=samples.begin()+samples.size()/2;
-    std::nth_element(samples.begin(),mid,samples.end());
-    return *mid;
-}
-
-struct ScaleGroup { int scale=0; uint64_t gcd=0; };
-
-std::map<std::string,ScaleGroup> normalize_prices(Columns& columns,Json& schema) {
-    std::map<std::string,ScaleGroup> groups;
-    for (const auto& [name,spec]:schema.items()) {
-        if (!spec.contains("scale_group")) continue;
-        auto& g=groups[spec.at("scale_group").get<std::string>()];
-        g.scale=std::max(g.scale,spec.value("scale",0));
-    }
-    for (auto& [name,values]:columns) {
-        auto& spec=schema.at(name);
-        if (!spec.contains("scale_group")) continue;
-        auto& group=groups.at(spec.at("scale_group").get<std::string>());
-        const int scale=spec.value("scale",0);
-        for (auto& value:values) {
-            value=rescale(value,scale,group.scale);
-            group.gcd=std::gcd(group.gcd,magnitude(value));
-        }
-        spec["scale"]=group.scale;
-    }
-    return groups;
-}
-
 Names dependencies(const Json& d,bool include_previous) {
     const auto kind=transform(d.at("transform"));
     Names deps;
@@ -153,72 +108,6 @@ Names dependencies(const Json& d,bool include_previous) {
     }
     return deps;
 }
-}
-
-void encode_block(Columns columns,Json schema,Json& header,std::vector<Bytes>& payload) {
-    const auto groups=normalize_prices(columns,schema);
-    for (const auto& [name,values]:columns) {
-        auto d=schema.at(name);
-        d["type"]=decimal_as_real(d.at("type").get<std::string>());
-        d["name"]=name;
-        d["first"]=values.empty()?0:values[0];
-        if (std::adjacent_find(values.begin(),values.end(),std::not_equal_to<>())==values.end()) {
-            d["transform"]="constant";
-            d["size"]=0;
-        } else {
-            d["transform"]=d.contains("prediction")?d.at("prediction").at("kind").get<std::string>():"delta";
-            auto model=model_for(name,d,columns,schema);
-            if (model.kind==Transform::amount && !d.at("prediction").contains("multiplier")) {
-                model.multiplier=estimate_multiplier(model);
-                d["prediction"]["multiplier"]=model.multiplier;
-            }
-            Values residual(values.size());
-            for (size_t i=1;i<values.size();++i) {
-                Wide prediction,value;
-                if (!model.predict(i,prediction) || __builtin_sub_overflow(Wide(values[i]),prediction,&value) ||
-                    value<INT64_MIN || value>INT64_MAX) {
-                    d["transform"]="direct";
-                    std::copy(values.begin()+1,values.end(),residual.begin()+1);
-                    break;
-                }
-                residual[i]=static_cast<int64_t>(value);
-            }
-            uint64_t gcd=d.contains("scale_group")?groups.at(d.at("scale_group").get<std::string>()).gcd:0;
-            for (auto value:residual) {
-                gcd=std::gcd(gcd,magnitude(value));
-                if (gcd==1) break;
-            }
-            const int64_t factor=gcd && gcd<=INT64_MAX?int64_t(gcd):1;
-            d["factor"]=factor;
-            U stream(residual.size());
-            for (size_t i=0;i<residual.size();++i) stream[i]=zz(residual[i]/factor);
-            auto [bytes,layout]=pack(stream);
-            if (d.at("transform")=="delta") {
-                const size_t changes=std::count_if(stream.begin(),stream.end(),[](auto v){return v!=0;});
-                if (changes && changes<=values.size()/32) {
-                    U sparse;
-                    sparse.reserve(changes*2);
-                    size_t previous=0;
-                    for (size_t i=1;i<stream.size();++i) if (stream[i]) {
-                        sparse.push_back(i-previous);
-                        sparse.push_back(stream[i]);
-                        previous=i;
-                    }
-                    auto [short_bytes,short_layout]=pack(sparse);
-                    const auto extra=Json{{"changes",changes}}.dump().size()+1;
-                    if (short_bytes.size()+extra<bytes.size()) {
-                        d["transform"]="changes";
-                        d["changes"]=changes;
-                        layout=std::move(short_layout);
-                        bytes=std::move(short_bytes);
-                    }
-                }
-            }
-            d.update(layout);
-            payload.push_back(std::move(bytes));
-        }
-        header["columns"].push_back(std::move(d));
-    }
 }
 
 Table decode_block(ByteSpan bytes,const Json& header,size_t offset,const Names* requested) {

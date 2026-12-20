@@ -46,22 +46,25 @@ uint64_t load_le(const uint8_t* data,size_t count) {
     return value;
 }
 
-std::pair<Bytes,Json> pack(const U& values) {
+std::pair<Bytes,Json> pack(const U& values,int mode,int preferred) {
     uint64_t maximum=0;
     for (auto value:values) maximum|=value;
     const int bits=std::max(1,int(std::bit_width(maximum)));
     const size_t plane=(values.size()+7)/8;
-    Bytes bit(plane*bits),byte(values.size()*8);
+    Bytes bit(mode==1?0:plane*bits),byte(values.size()*8);
     for (int j=0;j<(bits+7)/8;++j) {
         auto base=size_t(j)*values.size();
         for (size_t i=0;i<values.size();++i) byte[base+i]=values[i]>>(8*j);
+        if (mode==1) continue;
         for (size_t i=0;i<values.size();i+=8) {
             auto transposed=transpose8(load_le(byte.data()+base+i,std::min<size_t>(8,values.size()-i)));
             for (int k=0;k<std::min(8,bits-j*8);++k) bit[(8*j+k)*plane+i/8]=transposed>>(8*k);
         }
     }
-    auto bit_frame=compress(bit),byte_frame=compress(byte);
-    const bool use_bit=bit_frame.size()<=byte_frame.size();
+    auto bit_frame=mode==1?Bytes{}:compress(bit);
+    auto byte_frame=mode==0?Bytes{}:compress(byte);
+    const bool use_bit=mode==0 || (mode<0 && (bit_frame.size()<byte_frame.size() ||
+                         (bit_frame.size()==byte_frame.size() && preferred==0)));
     Bytes result=use_bit?std::move(bit_frame):std::move(byte_frame);
     return {result,{{"mode",use_bit?0:1},{"bits",bits},
                     {"raw_size",use_bit?bit.size():byte.size()},{"size",result.size()}}};
@@ -238,6 +241,8 @@ std::pair<Json,size_t> header(ByteSpan bytes) {
     check(size<=bytes.size()-12,"头部截断");
     auto description=parse_header_region(bytes.subspan(12,size));
     check(description.at("version")==1,"格式版本错误");
+    check(!description.contains("column_version") || description.at("column_version")==1 ||
+          description.at("column_version")==2,"列描述版本错误");
     return {description,12+size};
 }
 Bytes assemble(const Json& header,const std::vector<Bytes>& payload) {
@@ -278,7 +283,7 @@ void set_taker_encoding(Json& schema,bool enabled) {
 }
 
 template<class Input>
-static std::vector<uint8_t> encode_impl(Input&& input) {
+static std::vector<uint8_t> encode_impl(Input&& input,const Encoding& encoding) {
     const Table& table=input;
     check(table.columns.contains("time"),"缺少 time");
     const auto& time=table.columns.at("time");
@@ -298,116 +303,16 @@ static std::vector<uint8_t> encode_impl(Input&& input) {
                  {"first_time",rows?Json(time.front()):Json(nullptr)},
                  {"last_time",rows?Json(time.back()):Json(nullptr)}};
     std::vector<Bytes> payload;
-    const bool ohlc=table.columns.contains("open") && table.columns.contains("high")
-                    && table.columns.contains("low") && table.columns.contains("close");
-    const bool ratio=std::any_of(table.schema.begin(),table.schema.end(),[](const auto& spec) {
-        return spec.value("encoding","")=="ratio_1000";
-    });
-    if (!ohlc && !ratio) {
-        // TODO: 用专用 DSL 统一描述编码、变换及参数，避免每新增一种机制就增加头部字段。
-        header["codec"]="predictive";
-        encode_block(std::forward<Input>(input).columns,std::forward<Input>(input).schema,header,payload);
-        return assemble(header,payload);
-    }
-    auto columns=table.columns;
-    int price_scale=0;
-    uint64_t price_factor=0;
-    if (ohlc) {
-        for (auto name:{"open","high","low","close"}) {
-            price_scale=std::max(price_scale,table.schema.at(name).value("scale",0));
-        }
-        for (auto name:{"open","high","low","close"}) {
-            for (auto& value:columns.at(name)) {
-                value=rescale(value,table.schema.at(name).value("scale",0),price_scale);
-                price_factor=std::gcd(price_factor,value<0?uint64_t(0)-uint64_t(value):uint64_t(value));
-            }
-        }
-        if (!price_factor || price_factor>INT64_MAX) price_factor=1;
-        for (auto name:{"open","high","low","close"}) {
-            for (auto& value:columns.at(name)) value/=int64_t(price_factor);
-        }
-    }
-    for (const auto& [name,original]:table.columns) {
-        Json descriptor=table.schema.at(name);
-        descriptor["type"]=decimal_as_real(descriptor.at("type").get<std::string>());
-        descriptor["name"]=name;
-        auto values=columns.at(name);
-        uint64_t factor=1;
-        const bool price=ohlc && (name=="open" || name=="high" || name=="low" || name=="close");
-        if (descriptor.value("encoding", "") == "ratio_1000") {
-            const auto reference=descriptor.at("reference").get<std::string>();
-            const auto& volume=table.columns.at(reference);
-            const int volume_scale=table.schema.at(reference).value("scale",0);
-            const int value_scale=descriptor.value("scale",0);
-            const int common_scale=std::max(volume_scale,value_scale);
-            U direct(rows),centered(rows);
-            for (size_t i=0;i<rows;++i) {
-                const auto v=rescale(volume[i],volume_scale,common_scale);
-                const auto b=rescale(original[i],value_scale,common_scale);
-                check(v>=0 && b>=0 && b<=v,"比例列必须位于0与参照列之间");
-                const int64_t q=v?static_cast<int64_t>((__int128(b)*2000+v)/(__int128(v)*2)):0;
-                direct[i]=q;
-                centered[i]=zz(q-500);
-            }
-            auto [direct_bytes,direct_packing]=pack(direct);
-            auto [centered_bytes,centered_packing]=pack(centered);
-            const bool center=centered_bytes.size()<direct_bytes.size();
-            descriptor["type"]="real";
-            descriptor["scale"]=volume_scale+3;
-            check(volume_scale+3<=18,"比例恢复精度超出18位");
-            descriptor["factor"]=1;
-            descriptor["first"]=0;
-            descriptor["transform"]="ratio_1000";
-            descriptor["centered"]=center;
-            descriptor.update(center?centered_packing:direct_packing);
-            header["columns"].push_back(descriptor);
-            header["metadata"]["lossy_columns"][name]={{"reference",reference},{"ratio_step",0.001}};
-            payload.push_back(center?std::move(centered_bytes):std::move(direct_bytes));
-            continue;
-        }
-        if (price) {
-            factor=price_factor;
-            descriptor["scale"]=price_scale;
-        } else if (name!="time") {
-            factor=0;
-            for (auto value:values) factor=std::gcd(factor,value<0?uint64_t(0)-uint64_t(value):uint64_t(value));
-            if (!factor || factor>INT64_MAX) factor=1;
-            for (auto& value:values) value/=int64_t(factor);
-        }
-        descriptor["factor"]=factor;
-        descriptor["first"]=rows?values.front():0;
-        U stream(rows);
-        std::string transform="direct";
-        if (name=="time" || (name=="close" && price)) {
-            transform="delta";
-            for (size_t i=1;i<rows;++i) stream[i]=zz(checked(__int128(values[i])-values[i-1]));
-        } else if (price) {
-            transform=name;
-            const auto& open=columns.at("open");
-            const auto& close=columns.at("close");
-            for (size_t i=0;i<rows;++i) {
-                const __int128 value=name=="open" ? __int128(values[i])-close[i?i-1:0]
-                    : name=="high" ? __int128(values[i])-std::max(open[i],close[i])
-                    : __int128(std::min(open[i],close[i]))-values[i];
-                if (name!="open") check(value>=0,"OHLC 关系错误");
-                stream[i]=zz(checked(value));
-            }
-        } else {
-            for (size_t i=0;i<rows;++i) stream[i]=zz(values[i]);
-        }
-        descriptor["transform"]=transform;
-        auto [bytes,packing]=pack(stream);
-        descriptor.update(packing);
-        header["columns"].push_back(descriptor);
-        payload.push_back(std::move(bytes));
-    }
+    header["column_version"]=2;
+    encode_columns(std::forward<Input>(input).columns,std::forward<Input>(input).schema,encoding,header,payload);
     return assemble(header,payload);
 }
 
-std::vector<uint8_t> encode(const Table& table) {return encode_impl(table);}
-std::vector<uint8_t> encode(Table&& table) {return encode_impl(std::move(table));}
+std::vector<uint8_t> encode(const Table& table,const Encoding& encoding) {return encode_impl(table,encoding);}
+std::vector<uint8_t> encode(Table&& table,const Encoding& encoding) {return encode_impl(std::move(table),encoding);}
 static Table decode_selected(ByteSpan bytes,const std::vector<std::string>* requested) {
     auto [description,offset]=header(bytes);
+    if (description.value("column_version",1)==2) return decode_columns(bytes,description,offset,requested);
     if (description.value("codec","")=="predictive") return decode_block(bytes,description,offset,requested);
     const size_t rows=description.at("rows");
     Table table;
@@ -528,8 +433,8 @@ void write(const std::filesystem::path& path, const std::vector<uint8_t>& bytes)
     std::filesystem::rename(temporary,path);
 }
 
-void write(const std::filesystem::path& path, const Table& table) {
-    write(path,encode(table));
+void write(const std::filesystem::path& path, const Table& table,const Encoding& encoding) {
+    write(path,encode(table,encoding));
 }
 
 Table merge(const std::vector<Table>& inputs) {
