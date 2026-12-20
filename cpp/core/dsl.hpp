@@ -44,12 +44,8 @@ struct Definition {
     bool block_parameter = false;
 };
 
-struct Try {
-    Expr value;
-};
-
 struct Body {
-    std::vector<std::variant<Definition, Try>> steps;
+    std::vector<Definition> definitions;
     Expr result;
 };
 

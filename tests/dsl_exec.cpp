@@ -198,22 +198,17 @@ void selections_and_diagnostics() {
         x { return adaptive(x, x - (p*p*p)/3) }
         y { return smallest[y, y'] }
     )", {{"x", integer}, {"p", integer}, {"y", integer}});
-    auto root = ir.targets[0].result.node;
-    auto zstd = ir.nodes[root].args[1].node;
+    auto zstd = ir.targets[0].result.node;
     auto arrangement = ir.nodes[zstd].args[0].node;
-    auto bitplane = ir.nodes[arrangement].args[0].node;
-    auto zigzag = ir.nodes[bitplane].args[0].node;
+    auto sparse = ir.nodes[arrangement].args[0].node;
+    auto zigzag = ir.nodes[sparse].args[0].node;
     auto gcd = ir.nodes[zigzag].args[0].node;
     auto numbers = ir.nodes[gcd].args[0].node;
 
-    const std::array constant{Choice{root, 0}};
-    try {
-        NumericPlan(ir, 0, constant);
-        throw std::runtime_error("常量布局应有专用路径");
-    } catch (const CandidateError& error) {
-        expect(error.issue == CandidateIssue::NotNumeric && error.at.line == 2, "常量路径的源码位置");
-    }
-    std::array choices{Choice{root, 1}, Choice{arrangement, 0}, Choice{numbers, 0}};
+    std::array choices{Choice{arrangement, 0}, Choice{numbers, 1}};
+    const NumericPlan delta(ir, 0, choices);
+    expect(delta.is_delta() && delta.path().lookback == 1, "差分稀疏排列沿用数值计划");
+    choices[1].index = 0;
     const NumericPlan overflowing(ir, 0, choices);
     try {
         overflowing.encode(42, 0, [](auto, auto) { return high; });
@@ -221,11 +216,11 @@ void selections_and_diagnostics() {
     } catch (const CandidateError& error) {
         expect(error.issue == CandidateIssue::MathOverflow && error.at.line == 2, "溢出候选的算式位置");
     }
-    choices[2].index = 2;
+    choices[1].index = 2;
     const NumericPlan bare(ir, 0, choices);
     expect(bare.path().dependencies.empty(), "数值直选无预测依赖");
     expect(bare.encode(low, 0, {}) == low && bare.decode(high, 0, {}) == high, "直接候选跳过其他分支");
-    choices[2].index = 3;
+    choices[1].index = 3;
     try {
         NumericPlan(ir, 0, choices);
         throw std::runtime_error("无效编号应报错");

@@ -4,7 +4,7 @@
 
 namespace mktpack::dsl {
 
-enum class CandidateIssue { NotNumeric, NotInvertible, MathOverflow };
+enum class CandidateIssue { NotInvertible, MathOverflow, MissingParameter };
 
 struct CandidateError : std::runtime_error {
     CandidateIssue issue;
@@ -39,6 +39,9 @@ public:
 
     const TargetPath& path() const { return path_; }
     Operand residual() const { return residual_; }
+    bool is_delta() const;
+    BlockParameters bind(std::size_t rows, const ColumnReader& read,
+                         const std::map<std::string, std::int64_t>& overrides) const;
     // 参数以当前目标的槽编号绑定。未绑定的常量参数使用其 DSL 定义。
     std::int64_t encode(std::int64_t value, std::size_t row, const ColumnReader& read,
                         const BlockParameters& parameters = {}) const;

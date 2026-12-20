@@ -129,7 +129,7 @@ class Parser {
         auto lead = static_cast<unsigned char>(s.front());
         // 词法扫描已经验证了非 ASCII 词元的起始字符。
         return (lead >= 0x80 || ascii_start(lead)) &&
-            s != "col" && s != "try" && s != "return" && s != "smallest";
+            s != "col" && s != "return" && s != "smallest";
     }
 
     Token name() {
@@ -209,14 +209,10 @@ class Parser {
         Body body;
         while (!accept("return")) {
             if (current.text.empty() || current.text == "}") fail("缺少 return");
-            if (accept("try")) {
-                body.steps.emplace_back(Try{expression()});
-            } else {
-                bool parameter = accept("@");
-                auto key = name();
-                expect("=");
-                body.steps.emplace_back(Definition{std::move(key), expression(), parameter});
-            }
+            bool parameter = accept("@");
+            auto key = name();
+            expect("=");
+            body.definitions.push_back({std::move(key), expression(), parameter});
         }
         body.result = expression();
         expect("}");

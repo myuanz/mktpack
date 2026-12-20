@@ -144,10 +144,13 @@ void timestamps_and_scale() {
     expect(node(ir, trunc.args.at(0)).type == ValueType{Kind::Real, 36}, "中间乘积保留完整尺度");
     expect(node(ir, node(ir, ir.targets[2].result).args.at(1)).literal ==
            std::numeric_limits<std::int64_t>::min(), "有符号整数下界");
-    auto choice = ir.targets[0].result.node;
-    std::array selected{TargetSelection{0, {{choice, 0}}}};
+    const auto layout = node(ir, ir.targets[0].result).args.at(0);
+    const auto zigzag = node(ir, node(ir, layout).args.at(0)).args.at(0);
+    const auto numeric = node(ir, node(ir, zigzag).args.at(0)).args.at(0);
+    std::array selected{TargetSelection{0, {{layout.node, 0}, {numeric.node, 1}}}};
     auto paths = select_paths(ir, selected);
-    expect(paths[0].dependencies.empty() && paths[0].lookback == 0, "常量布局无投影依赖");
+    dependencies(paths[0], {{0, 1}});
+    expect(paths[0].lookback == 1, "时间戳稀疏差分只需一个初值");
     dependencies(paths[1], {{1, 1}, {1, 2}});
 }
 
@@ -167,20 +170,20 @@ void block_parameters_and_adaptive() {
         extra { return extra - @external }
     )", {{"amount", real2}, {"other", integer}, {"extra", integer}, {"price", real2}, {"volume", integer}});
     const auto root = ir.targets[0].result;
-    const auto& branches = node(ir, root);
-    expect(branches.op == Op::FirstPossible && branches.args.size() == 2, "库策略保留 try 顺序");
-    const auto& zstd = node(ir, branches.args.at(1));
+    const auto& zstd = node(ir, root);
+    expect(zstd.op == Op::Zstd, "库策略返回压缩布局");
     const auto layout = zstd.args.at(0);
     const auto& layouts = node(ir, layout);
-    expect(node(ir, layouts.args.at(0)).op == Op::Bitplane &&
-           node(ir, layouts.args.at(1)).op == Op::Byteplane, "物理候选保持顺序");
+    expect(node(ir, layouts.args.at(0)).op == Op::Sparse && node(ir, layouts.args.at(1)).op == Op::Bitplane &&
+           node(ir, layouts.args.at(2)).op == Op::Byteplane, "物理候选保持顺序");
     auto zigzag = node(ir, layouts.args.at(0)).args.at(0);
-    expect(zigzag.node == node(ir, layouts.args.at(1)).args.at(0).node, "物理候选共享同一数值流");
+    expect(zigzag.node == node(ir, layouts.args.at(1)).args.at(0).node &&
+           zigzag.node == node(ir, layouts.args.at(2)).args.at(0).node, "物理候选共享同一数值流");
     auto gcd = node(ir, zigzag).args.at(0);
     auto numeric = node(ir, gcd).args.at(0);
     const auto& numbers = node(ir, numeric);
     expect(numbers.op == Op::Smallest && numbers.args.size() == 3, "数值候选保持顺序");
-    std::array selected{TargetSelection{0, {{root.node, 1}, {layout.node, 1}, {numeric.node, 0}}}};
+    std::array selected{TargetSelection{0, {{layout.node, 0}, {numeric.node, 0}}}};
     auto paths = select_paths(ir, selected);
     dependencies(paths[0], {{0, 1}, {3, 0}, {4, 0}, {4, 1}});
     dependencies(paths[1], {{1, 1}});
@@ -200,13 +203,14 @@ void block_parameters_and_adaptive() {
            node(ir, ratio.args.at(0)).type == real2 && node(ir, ratio.args.at(1)).type == real2,
            "估计保留分子分母的原尺度");
 
-    selected[0].choices[2].index = 2;
+    selected[0].choices[1].index = 2;
     paths = select_paths(ir, selected);
     expect(paths[0].dependencies.empty() && paths[0].parameters.empty() && paths[0].uses_current_target,
            "直选路径跳过估计和其他候选");
-    selected[0].choices = {{root.node, 0}};
+    selected[0].choices[1].index = 1;
     paths = select_paths(ir, selected);
-    expect(paths[0].dependencies.empty() && !paths[0].uses_current_target, "常量路径无需残差");
+    dependencies(paths[0], {{0, 1}});
+    expect(paths[0].parameters.empty() && paths[0].uses_current_target, "稀疏一阶差分无需估计");
     auto separate = program("a { @k = median(round(b / count)) return a - @k }",
                             {{"a", integer}, {"b", integer}, {"count", integer}});
     const auto estimation_path = select_paths(separate).front();
@@ -222,10 +226,13 @@ void block_parameters_and_adaptive() {
     dependencies(select_paths(local_override, override_choice)[0], {{1, 0}});
     auto named_column = program("\nadaptive { return adaptive(adaptive, adaptive-adaptive') }", {{"adaptive", integer}});
     const auto layout_root = named_column.targets.at(0).result;
-    expect(node(named_column, layout_root).op == Op::FirstPossible &&
+    expect(node(named_column, layout_root).op == Op::Zstd &&
            node(named_column, layout_root).at.line == 2, "库策略和输入列同名，生成的节点保留调用位置");
-    std::array constant_choice{TargetSelection{0, {{layout_root.node, 0}}}};
-    dependencies(select_paths(named_column, constant_choice)[0], {});
+    const auto planes = node(named_column, layout_root).args.at(0);
+    const auto stream = node(named_column, node(named_column, planes).args.at(0)).args.at(0);
+    const auto residuals = node(named_column, node(named_column, stream).args.at(0)).args.at(0);
+    std::array direct{TargetSelection{0, {{planes.node, 0}, {residuals.node, 2}}}};
+    dependencies(select_paths(named_column, direct)[0], {});
 }
 
 void vectors() {
@@ -276,7 +283,7 @@ void candidate_cycles() {
     paths = select_paths(history);
     dependencies(paths[0], {{1, 0}});
     dependencies(paths[1], {{0, 1}});
-    auto sparse = program("a { return changes(a) } b { return b-a }", {{"a", integer}, {"b", integer}});
+    auto sparse = program("a { return sparse(zigzag(a)) } b { return b-a }", {{"a", integer}, {"b", integer}});
     paths = select_paths(sparse);
     dependencies(paths[0], {});
     dependencies(paths[1], {{0, 0}});
@@ -309,10 +316,12 @@ void diagnostics() {
     reject("v=[a,b]", {{"a", integer}, {"b", real2}}, "向量元素的类型或尺度冲突");
     reject("p=find([a,b],[a])", {{"a", integer}, {"b", integer}}, "查找需要");
     reject("a { return get([a], 0, b) }", {{"a", integer}, {"b", real2}}, "默认值尺度高于");
-    reject("a { return smallest[a, changes(a)] }", {{"a", integer}}, "候选类型冲突");
+    reject("a { return smallest[a, sparse(zigzag(a))] }", {{"a", integer}}, "候选类型冲突");
     reject("\n\na { return adaptive([a], 0) }", {{"a", integer}}, "算术需要标量数值", 3, 12);
-    reject("a { return constant(b) }", {{"a", integer}, {"b", integer}}, "需要当前目标列");
-    reject("a { try a return changes(a) }", {{"a", integer}}, "try 需要列布局");
+    reject("a { return constant(a) }", {{"a", integer}}, "未知函数或策略");
+    reject("a { return changes(a) }", {{"a", integer}}, "未知函数或策略");
+    reject("a { return sparse(a) }", {{"a", integer}}, "物理排列需要无符号整数流");
+    reject("a { return sparse(gcd(a)) }", {{"a", integer}}, "物理排列需要无符号整数流");
 }
 }
 

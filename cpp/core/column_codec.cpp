@@ -2,8 +2,10 @@
 #include "dsl_exec.hpp"
 #include <algorithm>
 #include <bit>
+#include <exception>
 #include <numeric>
 #include <set>
+#include <tuple>
 
 namespace mktpack::detail {
 namespace {
@@ -28,117 +30,322 @@ std::vector<InputColumn> input_columns(const Json& descriptions, bool predictive
     return inputs;
 }
 
+struct Route {
+    Indices candidates, layouts;
+
+    Indices& branches(const Node& n) {
+        const auto kind = n.type.kind;
+        return kind == ValueKind::Integer || kind == ValueKind::Real || kind == ValueKind::Timestamp
+            ? candidates : layouts;
+    }
+
+    void store(Json& d) const {
+        if (!candidates.empty()) d["candidates"] = candidates;
+        if (!layouts.empty()) d["layouts"] = layouts;
+    }
+};
+
 struct Plan {
-    std::string layout = "integer";
+    bool ratio = false;
+    bool sparse = false;
     int mode = -1;
-    std::optional<size_t> compare_layout;
     bool normalize = false;
-    const TargetIR* schema_target = nullptr;
+    bool schema_target = false;
     std::optional<NumericPlan> numeric;
     BlockParameters parameters;
     std::vector<ColumnDependency> dependencies;
     size_t offset = 0;
 
     size_t prefix(size_t rows) const {
-        return std::min(rows, numeric ? numeric->path().lookback : size_t(layout == "changes" || layout == "constant"));
+        return numeric ? std::min(rows, numeric->path().lookback) : 0;
     }
 };
 
-// 沿选中路径先序访问，每个共享节点只记一次。文件中的分支序号与 IR 节点编号无关。
-void plan_target(Plan& plan, const ProgramIR& ir, const TargetIR& target, Json& d,
-                 const ColumnEncoding* options, bool constant) {
-    const bool writing = options != nullptr;
-    Indices candidates, layouts, attempts;
-    if (!writing) {
-        candidates = d.value("candidates", Indices{});
-        layouts = d.value("layouts", Indices{});
-        attempts = d.value("attempts", Indices{});
-    }
-    size_t candidate = 0, layout = 0, attempt = 0;
+// 沿路径先序访问，每个共享节点只记一次。试写时返回首个尚未指定的选择点。
+const Node* plan_target(Plan& plan, const ProgramIR& ir, const TargetIR& target, Route& route,
+                        const ColumnEncoding* options = nullptr, bool estimate = true) {
+    Route used;
     std::vector<Choice> choices;
+    std::vector<Operand> estimates;
     std::set<NodeId> visited;
-    auto visit = [&](auto&& self, Operand ref) -> void {
-        if (!visited.insert(ref.node).second) return;
+    auto visit = [&](auto&& self, Operand ref) -> const Node* {
+        if (!visited.insert(ref.node).second) return nullptr;
         const auto& n = ir.nodes[ref.node];
         switch (n.op) {
-            case Op::FirstPossible:
             case Op::Smallest: {
-                size_t index = 0;
-                if (n.op == Op::FirstPossible) {
-                    if (writing) {
-                        while (!constant && index + 1 < n.args.size() &&
-                               ir.nodes[n.args[index].node].op == Op::Constant) ++index;
-                        attempts.push_back(index);
-                    }
-                    index = attempts.at(attempt++);
-                } else {
-                    const auto kind = n.type.kind;
-                    const bool number = kind == ValueKind::Integer || kind == ValueKind::Real || kind == ValueKind::Timestamp;
-                    auto& list = number ? candidates : layouts;
-                    auto& next = number ? candidate : layout;
-                    if (writing) {
-                        const auto& given = number ? options->candidates : options->layouts;
-                        list.push_back(next < given.size() ? given[next] : 0);
-                        // 两种排列共享同一整数流时，沿用 pack 的压缩比较，写回胜者的源码序号。
-                        if (next >= given.size() && kind == ValueKind::Bytes && n.args.size() == 2) {
-                            const auto& a = ir.nodes[n.args[0].node];
-                            const auto& b = ir.nodes[n.args[1].node];
-                            if (((a.op == Op::Bitplane && b.op == Op::Byteplane) ||
-                                 (a.op == Op::Byteplane && b.op == Op::Bitplane)) &&
-                                a.args[0].node == b.args[0].node) plan.compare_layout = next;
-                        }
-                    }
-                    index = list.at(next++);
-                }
+                const auto& list = route.branches(n);
+                auto& path = used.branches(n);
+                if (path.size() == list.size()) return &n;
+                const auto index = list[path.size()];
                 if (index >= n.args.size()) throw CompileError(ref.at, "候选编号无效");
+                path.push_back(index);
                 choices.push_back({ref.node, index});
-                self(self, n.args[index]);
-                return;
+                return self(self, n.args[index]);
             }
-            case Op::Parameter: return;
-            case Op::Constant: plan.layout = "constant"; return;
-            case Op::Changes: plan.layout = "changes"; return;
+            case Op::Parameter:
+                if (options && estimate && !n.args.empty() && !options->parameters.contains(n.parameter))
+                    estimates.push_back(n.args.front());
+                return nullptr;
+            case Op::Sparse: plan.sparse = true; break;
             case Op::Gcd: plan.normalize = true; break;
             case Op::Bitplane: plan.mode = 0; break;
             case Op::Byteplane: plan.mode = 1; break;
             default: break;
         }
-        for (auto arg : n.args) self(self, arg);
+        for (auto arg : n.args) if (auto branch = self(self, arg)) return branch;
+        return nullptr;
     };
-    visit(visit, target.result);
-    if (writing) {
-        check(plan.layout != "constant" || constant, "常量列包含不同的值");
-        d["layout"] = plan.layout;
-        if (!candidates.empty()) d["candidates"] = candidates;
-        if (!layouts.empty()) d["layouts"] = layouts;
-        if (!attempts.empty()) d["attempts"] = attempts;
-    } else {
-        check(d.at("layout") == plan.layout && candidates.size() == candidate && layouts.size() == layout &&
-              attempts.size() == attempt, "程序与布局选择不符");
-        if (plan.mode != -1 && d.at("size") != 0) check(d.at("mode") == plan.mode, "程序与物理排列不符");
-    }
-    if (plan.layout != "integer") return;
+    if (auto branch = visit(visit, target.result)) return branch;
+    if (options) {
+        // 估计式最后访问，与残差共用选择，单独出现的候选不写入文件。
+        const auto count = used.candidates.size();
+        for (size_t i = 0; i < estimates.size(); ++i)
+            if (auto branch = visit(visit, estimates[i])) return branch;
+        used.candidates.resize(count);
+        route = std::move(used);
+    } else check(used.candidates == route.candidates && used.layouts == route.layouts, "程序与布局选择不符");
     plan.numeric.emplace(ir, target.column, choices);
-    const auto& path = plan.numeric->path();
-    plan.dependencies = path.dependencies;
-    for (auto id : path.parameters) {
+    plan.dependencies = plan.numeric->path().dependencies;
+    return nullptr;
+}
+
+void parameter_fields(Plan& plan, const ProgramIR& ir, Json& d, bool writing) {
+    std::map<std::string, size_t> counts;
+    for (auto id : plan.numeric->path().parameters) {
         const auto& node = ir.nodes[id];
-        const auto& name = node.parameter;
-        if (writing && options->parameters.contains(name))
-            d["parameters"][name] = options->parameters.at(name);
-        if (d.contains("parameters") && d.at("parameters").contains(name))
+        auto name = node.parameter;
+        if (auto n = ++counts[name]; n > 1) name += "#" + std::to_string(n);
+        if (writing) {
+            if (auto value = plan.parameters.find(id); value != plan.parameters.end())
+                d["parameters"][name] = value->second;
+        } else if (d.contains("parameters") && d.at("parameters").contains(name)) {
             plan.parameters[id] = d.at("parameters").at(name);
-        else if (node.args.empty() || ir.nodes[node.args.front().node].op != Op::Literal)
+        } else if (node.args.empty() || ir.nodes[node.args.front().node].op != Op::Literal) {
             throw CompileError(node.at, "缺少块参数 @" + name);
+        }
     }
 }
+
+struct Trial {
+    Plan plan;
+    Route route;
+    Json description;
+    Bytes payload;
+    size_t cost = 0;
+};
+
+struct Search {
+    const ProgramIR& ir;
+    const TargetIR& target;
+    const ColumnEncoding& options;
+    const Values& values;
+    const ColumnReader& read;
+    const Json& description;
+    bool constant;
+    bool schema_target;
+
+    // 并列的物理排列共享整数流。每种排列只试一次，平局按各自的首个编号决定。
+    struct Layouts {
+        size_t slot = SIZE_MAX;
+        size_t sparse = SIZE_MAX, bit = SIZE_MAX, byte = SIZE_MAX;
+
+        static Layouts fixed(const Plan& plan) {
+            Layouts result;
+            if (plan.sparse) result.sparse = 0;
+            else {
+                if (plan.mode != 1) result.bit = 0;
+                if (plan.mode != 0) result.byte = 0;
+            }
+            return result;
+        }
+    };
+
+    std::optional<Layouts> shared_layouts(const Node& branch, size_t slot) const {
+        if (branch.type.kind != ValueKind::Bytes) return {};
+        Layouts layouts{slot};
+        const auto& first = ir.nodes[branch.args.front().node];
+        for (size_t i = 0; i < branch.args.size(); ++i) {
+            const auto& n = ir.nodes[branch.args[i].node];
+            if (n.args[0].node != first.args[0].node) return {};
+            switch (n.op) {
+                case Op::Sparse: layouts.sparse = std::min(layouts.sparse, i); break;
+                case Op::Bitplane: layouts.bit = std::min(layouts.bit, i); break;
+                case Op::Byteplane: layouts.byte = std::min(layouts.byte, i); break;
+                default: return {};
+            }
+        }
+        return layouts;
+    }
+
+    U integer_stream(const Plan& plan, Json& d, bool sample, size_t& nonzero) const {
+        const auto prefix = plan.prefix(values.size());
+        uint64_t divisor = plan.normalize ? description.value("factor", uint64_t(0)) : 1;
+        U stream;
+        stream.reserve(sample ? 1024 : values.size() - prefix);
+        auto append = [&](size_t begin, size_t end) {
+            for (size_t i = std::max(prefix, begin); i < end; ++i) {
+                const auto r = plan.numeric->encode(values[i], i, read, plan.parameters);
+                stream.push_back(uint64_t(r));
+                nonzero += r != 0;
+                if (divisor != 1) divisor = std::gcd(divisor, r < 0 ? 0 - uint64_t(r) : uint64_t(r));
+            }
+        };
+        if (sample) {
+            // 四段含块首尾，历史引用始终指向原列。
+            for (size_t i = 0; i < 4; ++i) {
+                const auto begin = (values.size() - 256) * i / 3;
+                append(begin, begin + 256);
+            }
+        } else append(prefix, values.size());
+        if (!divisor) divisor = 1;
+        d["factor"] = divisor;
+        for (auto& bits : stream) bits = zz(int64_t(__int128(std::bit_cast<int64_t>(bits)) / divisor));
+        return stream;
+    }
+
+    enum class Pass { Constant, Compare, FilterSparse };
+
+    std::optional<Trial> compress(Plan plan, Route route, std::optional<Layouts> layouts,
+                                  SearchBudget budget, Pass pass, bool sample) const {
+        Json d;
+        if (!sample) {
+            d = description;
+            d["layout"] = "integer";
+            d["initial"] = Values(values.begin(), values.begin() + plan.prefix(values.size()));
+            parameter_fields(plan, ir, d, true);
+            if (schema_target && d.contains("parameters")) d.at("prediction").erase("multiplier");
+        }
+        size_t nonzero = 0;
+        U stream;
+        if (pass == Pass::Constant) d["factor"] = 1;
+        else stream = integer_stream(plan, d, sample, nonzero);
+
+        const auto choices = layouts.value_or(Layouts::fixed(plan));
+        const bool dense = choices.bit != SIZE_MAX || choices.byte != SIZE_MAX;
+        const bool filter = budget != SearchBudget::Exhaustive && (dense || pass == Pass::FilterSparse);
+        size_t index = SIZE_MAX;
+        Bytes payload;
+        Json packing;
+        if (stream.empty()) {
+            // 空流无需试压，沿用源码首项或已指定的排列。
+            if (plan.sparse) d["nonzero"] = 0;
+        } else {
+            if (choices.sparse != SIZE_MAX && (!filter || nonzero <= stream.size() / 32)) {
+                index = choices.sparse;
+                U pairs;
+                pairs.reserve(nonzero * 2);
+                size_t previous = 0;
+                for (size_t i = 0; i < stream.size(); ++i) if (stream[i]) {
+                    pairs.push_back(i + 1 - previous);
+                    pairs.push_back(stream[i]);
+                    previous = i + 1;
+                }
+                if (nonzero) std::tie(payload, packing) = pack(pairs);
+            }
+            if (dense && (index == SIZE_MAX || nonzero)) {
+                const int mode = choices.bit == SIZE_MAX ? 1 : choices.byte == SIZE_MAX ? 0 : -1;
+                auto [bytes, fields] = pack(stream, mode, choices.byte < choices.bit);
+                const auto rank = fields.at("mode") == 1 ? choices.byte : choices.bit;
+                if (index == SIZE_MAX || std::pair(bytes.size(), rank) < std::pair(payload.size(), index)) {
+                    index = rank;
+                    packing = std::move(fields);
+                    payload = std::move(bytes);
+                }
+            }
+            if (index == SIZE_MAX) return {};
+            if (index == choices.sparse) d["nonzero"] = nonzero;
+            if (layouts) route.layouts[choices.slot] = index;
+        }
+        if (!sample) {
+            route.store(d);
+            if (!payload.empty()) d.update(packing);
+        }
+        const auto cost = payload.size() + (sample ? 0 : d.dump().size());
+        return Trial{std::move(plan), std::move(route), std::move(d), std::move(payload), cost};
+    }
+
+    std::optional<Trial> select(Route route, SearchBudget budget, Pass pass, bool sample = false,
+                                std::optional<Layouts> layouts = {}) const {
+        Plan plan;
+        const bool probe = pass == Pass::Constant;
+        const auto* branch = plan_target(plan, ir, target, route, &options, !probe);
+        if (!branch) {
+            if (probe) {
+                if (!plan.sparse || !plan.numeric->is_delta()) return {};
+            } else plan.parameters = plan.numeric->bind(values.size(), read, options.parameters);
+            return compress(std::move(plan), std::move(route), layouts, budget, pass, sample);
+        }
+        auto& indices = route.branches(*branch);
+        if (auto shared = shared_layouts(*branch, indices.size())) {
+            if (probe && shared->sparse == SIZE_MAX) return {};
+            indices.push_back(probe ? shared->sparse : 0);
+            return select(std::move(route), budget, pass, sample, shared);
+        }
+
+        const auto kind = branch->type.kind;
+        const bool numeric = kind != ValueKind::Layout && kind != ValueKind::Bytes;
+        if (probe && numeric && !plan.sparse) return {};
+        const bool screen = numeric && budget == SearchBudget::Balanced && !sample && !probe &&
+                            values.size() > 1024 && branch->args.size() > 1;
+        const bool filter = !numeric && pass == Pass::Compare && budget != SearchBudget::Exhaustive;
+        std::optional<Trial> best;
+        auto cost = [kind](const Trial& trial) { return kind == ValueKind::Bytes ? trial.payload.size() : trial.cost; };
+        std::exception_ptr failure;
+        Indices deferred;
+        indices.push_back(0);
+        for (size_t i = 0; i < branch->args.size(); ++i) {
+            indices.back() = i;
+            try {
+                auto trial = select(route, budget, filter ? Pass::FilterSparse : pass, sample || screen, layouts);
+                if (!trial) {
+                    deferred.push_back(i);
+                    continue;
+                }
+                if (probe || (numeric && budget == SearchBudget::Fast)) return trial;
+                if (!best || cost(*trial) < cost(*best)) best = std::move(trial);
+            } catch (const CandidateError&) {
+                failure = std::current_exception();
+            }
+        }
+        if (!best) {
+            if (probe) return {};
+            if (deferred.empty()) std::rethrow_exception(failure);
+            if (!filter) return {};
+            // 密度门槛只用于择优，没有其他可行布局时仍可写入稀疏流。
+            for (auto i : deferred) {
+                indices.back() = i;
+                auto trial = select(route, budget, pass, sample, layouts);
+                if (!best || cost(*trial) < cost(*best)) best = std::move(trial);
+            }
+            return best;
+        }
+        if (screen) {
+            try {
+                return compress(std::move(best->plan), std::move(best->route), layouts, budget, pass, false);
+            } catch (const CandidateError& error) {
+                if (error.issue != CandidateIssue::MathOverflow) throw;
+                indices.pop_back();
+                return select(route, SearchBudget::Exhaustive, pass, false, layouts);
+            }
+        }
+        return best;
+    }
+
+    Trial run(SearchBudget budget) const {
+        Route route{options.candidates, options.layouts};
+        if (constant) {
+            if (auto trial = select(route, budget, Pass::Constant)) return std::move(*trial);
+        }
+        return std::move(*select(route, budget, Pass::Compare));
+    }
+};
 
 struct Program {
     ProgramIR explicit_ir, defaults;
     std::vector<Plan> plans;
     Indices order;
 
-    Program(Json& header, const Encoding* encoding, const Columns* columns,
+    Program(Json& header, const Encoding* encoding, const Columns* columns, std::vector<Bytes>* payload,
             const std::vector<std::string>* requested = nullptr) {
         auto& descriptions = header.at("columns");
         auto& source = header.at("program");
@@ -153,12 +360,15 @@ struct Program {
         std::vector<bool> specified(count), constants(count);
         for (const auto& target : explicit_ir.targets) specified[target.column] = true;
         Encoding fallback;
+        std::vector<const Values*> input;
         if (encoding) {
             for (const auto& [name, option] : encoding->columns)
                 check(ids.contains(name) && specified[ids.at(name)], "固定选择需要指定编码目标");
             fallback = schema_encoding(*columns, descriptions, specified, constants);
             source["defaults"] = fallback.program;
+            for (const auto& [name, values] : *columns) input.push_back(&values);
         }
+        const ColumnReader read = [&](size_t col, size_t row) { return (*input[col])[row]; };
         for (size_t i = 0; i < count; ++i) inputs[i].name = "c" + std::to_string(i);
         defaults = compile(parse(source.at("defaults").get_ref<const std::string&>()), inputs);
         const ColumnEncoding empty;
@@ -168,21 +378,33 @@ struct Program {
                 const auto id = target.column;
                 const auto& name = explicit_ir.columns[id].name;
                 auto& d = descriptions[id];
+                auto& plan = plans[id];
                 check((ir == &explicit_ir) == specified[id] && d.value("layout", "") != "ratio_1000",
                       "重复的列编码目标");
-                const ColumnEncoding* options = nullptr;
-                if (encoding) options = config->columns.contains(name) ? &config->columns.at(name) : &empty;
-                if (ir == &defaults) plans[id].schema_target = &target;
-                plan_target(plans[id], *ir, target, d, options, constants[id]);
+                if (encoding) {
+                    const auto& options = config->columns.contains(name) ? config->columns.at(name) : empty;
+                    Search search{*ir, target, options, *input[id], read, d, constants[id], ir == &defaults};
+                    auto chosen = search.run(encoding->budget);
+                    plan = std::move(chosen.plan);
+                    d = std::move(chosen.description);
+                    (*payload)[id] = std::move(chosen.payload);
+                } else {
+                    Route route{d.value("candidates", Indices{}), d.value("layouts", Indices{})};
+                    check(!plan_target(plan, *ir, target, route) && d.at("layout") == "integer" &&
+                          plan.sparse == d.contains("nonzero"), "程序与布局选择不符");
+                    if (plan.mode != -1 && d.at("size") != 0) check(d.at("mode") == plan.mode, "程序与物理排列不符");
+                    parameter_fields(plan, *ir, d, false);
+                }
+                plan.schema_target = ir == &defaults;
             }
         }
         for (size_t i = 0; i < count; ++i) {
             auto& plan = plans[i];
             const auto& d = descriptions[i];
             if (d.at("layout") == "ratio_1000") {
-                plan.layout = "ratio_1000";
+                plan.ratio = true;
                 plan.dependencies.push_back({ids.at(d.at("reference")), 0, {}});
-            } else check(plan.layout != "integer" || plan.numeric.has_value(), "列缺少编码目标");
+            } else check(plan.numeric.has_value(), "列缺少编码目标");
         }
 
         // 跨行引用只影响列集合，同行引用决定每一行的恢复顺序。
@@ -207,120 +429,72 @@ struct Program {
     }
 };
 
-void encode_stream(const Plan& plan, const Values& values, const ColumnReader& read, Json& d, Bytes& payload) {
-    if (plan.layout == "ratio_1000") return;
-    const auto prefix = plan.prefix(values.size());
-    d["initial"] = Values(values.begin(), values.begin() + prefix);
-    if (plan.layout == "constant") return;
-    U stream;
-    if (plan.layout == "changes") {
-        size_t previous = 0;
-        for (size_t i = 1; i < values.size(); ++i) if (values[i] != values[previous]) {
-            stream.push_back(i - previous);
-            stream.push_back(zz(std::bit_cast<int64_t>(uint64_t(values[i]) - uint64_t(values[previous]))));
-            previous = i;
-        }
-        d["changes"] = stream.size() / 2;
-    } else {
-        uint64_t divisor = plan.normalize ? d.value("factor", uint64_t(0)) : 1;
-        stream.reserve(values.size() - prefix);
-        for (size_t i = prefix; i < values.size(); ++i) {
-            const auto r = plan.numeric->encode(values[i], i, read, plan.parameters);
-            stream.push_back(uint64_t(r));
-            if (divisor != 1) divisor = std::gcd(divisor, r < 0 ? 0 - uint64_t(r) : uint64_t(r));
-        }
-        if (!divisor) divisor = 1;
-        d["factor"] = divisor;
-        for (auto& bits : stream) bits = zz(int64_t(__int128(std::bit_cast<int64_t>(bits)) / divisor));
-    }
-    if (!stream.empty()) {
-        auto [bytes, packing] = plan.compare_layout ? pack(stream, -1, plan.mode) : pack(stream, plan.mode);
-        if (plan.compare_layout && packing.at("mode") != plan.mode) d["layouts"][*plan.compare_layout] = 1;
-        d.update(packing);
-        payload = std::move(bytes);
-    }
-}
-
-void decode_stream(const Plan& plan, ByteSpan bytes, Values& values, const Json& d, bool predictive_v1) {
+// 稀疏的一阶差分可逐段填充，其余残差留给逐行求逆。
+bool decode_stream(const Plan& plan, ByteSpan bytes, Values& values, const Json& d, bool predictive_v1) {
     const size_t rows = values.size();
-    // v1 预测块的整数流始终包含首行占位，原值来自 first，连 direct 和 reference 也如此。
-    const auto prefix = predictive_v1 ? 0 : plan.prefix(rows);
+    // v1 的稠密流含首行占位，原值来自 first，连 direct 和 reference 也如此。
+    const auto prefix = predictive_v1 && !plan.sparse ? 0 : plan.prefix(rows);
     if (predictive_v1) {
         if (rows) values.front() = d.at("first");
-    } else if (plan.layout != "ratio_1000") {
+    } else if (!plan.ratio) {
         const auto& initial = d.at("initial");
         check(initial.is_array() && initial.size() == prefix, "初值个数与路径不符");
         std::copy(initial.begin(), initial.end(), values.begin());
     }
-    const bool sparse = plan.layout == "changes";
-    const size_t changes = sparse ? d.at("changes").get<size_t>() : 0;
-    check(!changes || (changes < rows && changes <= SIZE_MAX / 2), "变更计数错误");
-    const auto count = sparse ? changes * 2 : plan.layout == "constant" ? 0 : rows - prefix;
+    const size_t nonzero = plan.sparse ? d.at("nonzero").get<size_t>() : 0;
+    check(nonzero <= rows - prefix && nonzero <= SIZE_MAX / 2, "非零项计数错误");
+    const auto count = plan.sparse ? nonzero * 2 : rows - prefix;
     if (!predictive_v1) check((count == 0) == (d.at("size") == 0), "载荷长度与布局不符");
     const auto* stream = count || d.at("size") != 0 ? unpack_stream(bytes, plan.offset, d, count) : nullptr;
-    if (plan.layout == "constant" || sparse) {
-        if (!rows) return;
-        auto value = values.front();
-        const int64_t factor = predictive_v1 && sparse ? d.at("factor").get<int64_t>() : 1;
-        size_t previous = 0;
-        for (size_t i = 0; i < count; i += 2) {
-            const auto gap = stream[i];
-            check(gap && gap < rows - previous, "变更位置错误");
-            std::fill_n(values.begin() + previous, gap, value);
-            previous += gap;
-            const auto delta = unzz(stream[i + 1]);
-            value = predictive_v1 ? checked(__int128(value) + __int128(delta) * factor)
-                                  : std::bit_cast<int64_t>(uint64_t(value) + uint64_t(delta));
-        }
-        std::fill(values.begin() + previous, values.end(), value);
-    } else if (plan.layout == "ratio_1000") {
+    if (plan.ratio) {
         const bool centered = d.value("centered", false);
         for (size_t i = 0; i < rows; ++i) {
             check(stream[i] <= 1000, "比例量化值越界");
             values[i] = centered ? unzz(stream[i]) + 500 : int64_t(stream[i]);
         }
-    } else {
-        const __int128 divisor = predictive_v1 ? __int128(d.at("factor").get<int64_t>()) : d.at("factor").get<uint64_t>();
-        if (!predictive_v1)
-            check(divisor && divisor <= (uint64_t(1) << 63) && (plan.normalize || divisor == 1), "整数流因数错误");
+        return true;
+    }
+    const __int128 divisor = predictive_v1 ? __int128(d.at("factor").get<int64_t>()) : d.at("factor").get<uint64_t>();
+    if (!predictive_v1)
+        check(divisor && divisor <= (uint64_t(1) << 63) && (plan.normalize || divisor == 1), "整数流因数错误");
+    if (!plan.sparse) {
         for (size_t i = predictive_v1 ? 1 : 0; i < count; ++i)
             values[prefix + i] = checked(__int128(unzz(stream[i])) * divisor);
+        return true;
     }
+
+    const bool delta = plan.numeric->is_delta();
+    size_t next = prefix;
+    for (size_t i = 0; i < count; i += 2) {
+        const auto gap = stream[i];
+        check(gap && gap <= rows - next, "稀疏行距错误");
+        check(predictive_v1 || stream[i + 1], "稀疏项不能为零");
+        const auto row = next + gap - 1;
+        const auto residual = __int128(unzz(stream[i + 1])) * divisor;
+        if (delta) {
+            const auto previous = values[next - 1];
+            std::fill(values.begin() + next, values.begin() + row, previous);
+            values[row] = predictive_v1 ? checked(previous + residual)
+                                       : std::bit_cast<int64_t>(uint64_t(previous) + uint64_t(checked(residual)));
+        } else values[row] = checked(residual);
+        next = row + 1;
+    }
+    if (delta && next < rows) std::fill(values.begin() + next, values.end(), values[next - 1]);
+    return !delta;
 }
 }
 
 void encode_columns(Columns columns, Json schema, const Encoding& encoding, Json& header, std::vector<Bytes>& payload) {
     prepare_columns(columns, schema, header, payload);
     header["program"] = Json::object();
-    const Program program(header, &encoding, &columns);
-    std::vector<const Values*> input;
-    for (const auto& [name, values] : columns) input.push_back(&values);
-    const ColumnReader read = [&](size_t col, size_t row) { return (*input[col])[row]; };
-    for (size_t i = 0; i < input.size(); ++i) {
-        const auto& plan = program.plans[i];
-        auto& d = header["columns"][i];
-        try {
-            encode_stream(plan, *input[i], read, d, payload[i]);
-        } catch (const dsl::CandidateError& error) {
-            if (!plan.schema_target || error.issue != dsl::CandidateIssue::MathOverflow) throw;
-            // 默认累计额预测超出数学范围时，改用 adaptive 的一阶差分。
-            if (d.contains("parameters")) {
-                d["prediction"]["multiplier"] = d.at("parameters").at("multiplier");
-                d.erase("parameters");
-            }
-            Plan delta;
-            const ColumnEncoding choice{{1}};
-            plan_target(delta, program.defaults, *plan.schema_target, d, &choice, false);
-            encode_stream(delta, *input[i], read, d, payload[i]);
-        }
-    }
+    const Program program(header, &encoding, &columns, &payload);
 }
 
 Table decode_columns(ByteSpan bytes, Json& header, size_t offset, const std::vector<std::string>* requested) {
     const bool predictive_v1 = header.value("column_version", 1) == 1;
     if (predictive_v1)
         header["program"] = {{"source", ""}, {"defaults", predictive_program(header.at("columns"))}};
-    Program program(header, nullptr, nullptr, requested);
+    Program program(header, nullptr, nullptr, nullptr, requested);
     const auto& descriptions = header.at("columns");
     for (size_t i = 0; i < descriptions.size(); ++i) {
         const size_t size = descriptions[i].at("size");
@@ -333,6 +507,7 @@ Table decode_columns(ByteSpan bytes, Json& header, size_t offset, const std::vec
     table.metadata = header.at("metadata");
     const size_t rows = header.at("rows");
     std::vector<Values*> output(descriptions.size());
+    Indices restore;
     for (auto id : program.order) {
         const auto& d = descriptions[id];
         const auto& plan = program.plans[id];
@@ -343,23 +518,23 @@ Table decode_columns(ByteSpan bytes, Json& header, size_t offset, const std::vec
         if (!predictive_v1 && plan.schema_target && spec.contains("prediction") && spec.at("prediction").at("kind") == "trade_value" &&
             d.contains("parameters") && d.at("parameters").contains("multiplier"))
             spec["prediction"]["multiplier"] = d.at("parameters").at("multiplier");
-        if (plan.layout == "ratio_1000") {
-            spec["encoding"] = plan.layout;
+        if (plan.ratio) {
+            spec["encoding"] = "ratio_1000";
             spec["reference"] = d.at("reference");
         }
         auto& values = table.columns[name];
         values.resize(rows);
         output[id] = &values;
-        decode_stream(plan, bytes, values, d, predictive_v1);
+        if (decode_stream(plan, bytes, values, d, predictive_v1)) restore.push_back(id);
     }
     const ColumnReader read = [&](size_t col, size_t row) { return (*output[col])[row]; };
-    for (size_t row = predictive_v1 ? 1 : 0; row < rows; ++row) {
-        for (auto id : program.order) {
+    for (size_t row = predictive_v1 ? 1 : 0; row < rows && !restore.empty(); ++row) {
+        for (auto id : restore) {
             const auto& plan = program.plans[id];
             auto& value = (*output[id])[row];
             if (plan.numeric && row >= plan.numeric->path().lookback)
                 value = plan.numeric->decode(value, row, read, plan.parameters);
-            else if (plan.layout == "ratio_1000")
+            else if (plan.ratio)
                 value = checked(__int128(value) * read(plan.dependencies.front().column, row));
         }
     }

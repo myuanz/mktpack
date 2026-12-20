@@ -16,7 +16,7 @@ detail::PathChoices::PathChoices(const ProgramIR& ir, Position at, std::span<con
     for (auto [id, index] : selected) {
         if (id >= ir.nodes.size()) throw CompileError(at, "未知候选节点");
         const auto& n = ir.nodes[id];
-        if ((n.op != Op::Smallest && n.op != Op::FirstPossible) || index >= n.args.size())
+        if (n.op != Op::Smallest || index >= n.args.size())
             throw CompileError(n.at, "候选编号无效");
         if (!choices.emplace(id, index).second) throw CompileError(n.at, "重复的候选选择");
     }
@@ -43,7 +43,7 @@ constexpr std::pair<std::string_view, Op> builtins[] = {
     {"min", Op::Min}, {"max", Op::Max}, {"trunc", Op::Trunc},
     {"find", Op::Find}, {"find_nonzero", Op::FindNonzero}, {"get", Op::Get},
     {"round", Op::Round}, {"median", Op::Median},
-    {"constant", Op::Constant}, {"changes", Op::Changes}, {"gcd", Op::Gcd},
+    {"gcd", Op::Gcd}, {"sparse", Op::Sparse},
     {"zigzag", Op::Zigzag}, {"bitplane", Op::Bitplane}, {"byteplane", Op::Byteplane}, {"zstd", Op::Zstd}
 };
 
@@ -206,21 +206,14 @@ class Binder {
             env.add(arg, id);
             bound.formals.push_back(id);
         }
-        for (const auto& step : body.steps) {
-            if (auto def = std::get_if<Definition>(&step)) {
-                auto id = add({BindingKind::Definition, &def->name, def});
-                env.add(def->name, id, def->block_parameter);
-                bound.definitions.push_back(id);
-                if (owner) bindings[*owner].dependencies.emplace_back(id, def->name.at);
-            }
+        for (const auto& def : body.definitions) {
+            auto id = add({BindingKind::Definition, &def.name, &def});
+            env.add(def.name, id, def.block_parameter);
+            bound.definitions.push_back(id);
+            if (owner) bindings[*owner].dependencies.emplace_back(id, def.name.at);
         }
-        for (const auto& step : body.steps) {
-            if (auto def = std::get_if<Definition>(&step)) {
-                auto key = def->block_parameter ? "@" + def->name.text : def->name.text;
-                bind_expression(def->value, env, env.names.at(key));
-            } else {
-                bind_expression(std::get<Try>(step).value, env, owner);
-            }
+        for (auto id : bound.definitions) {
+            bind_expression(bindings[id].definition->value, env, id);
         }
         bind_expression(body.result, env, owner);
         return bound;
@@ -274,10 +267,9 @@ public:
         // 库策略单独绑定，调用者的局部定义不会改变其实现。
         static const auto adaptive = parse(R"(
             adaptive(x, residual) {
-                try constant(x)
                 a = smallest[residual, x - x', x]
                 b = zigzag(gcd(a))
-                c = smallest[bitplane(b), byteplane(b)]
+                c = smallest[sparse(b), bitplane(b), byteplane(b)]
                 return zstd(c)
             }
         )");
@@ -369,17 +361,13 @@ class Compiler {
             case Op::Median:
                 if (!scalar(a) || !numeric(a.kind)) fail(token, "median 需要数值");
                 break;
-            case Op::Constant:
-            case Op::Changes:
-                if (!scalar(a)) fail(token, "列布局需要数值列");
-                out = {Kind::Layout};
-                break;
             case Op::Gcd:
             case Op::Zigzag:
                 if (!scalar(a) && !(op == Op::Zigzag && a.kind == Kind::SignedStream))
                     fail(token, "整数流变换需要数值");
                 out = {op == Op::Gcd ? Kind::SignedStream : Kind::Unsigned};
                 break;
+            case Op::Sparse:
             case Op::Bitplane:
             case Op::Byteplane:
                 if (a.kind != Kind::Unsigned) fail(token, "物理排列需要无符号整数流");
@@ -465,23 +453,11 @@ class Compiler {
         return value;
     }
 
-    Operand body(const Binder& bound, const BoundBody& body, std::span<const Operand> args, Position at) {
+    Operand body(const Binder& bound, const BoundBody& body, std::span<const Operand> args) {
         Values locals;
         for (std::size_t i = 0; i < args.size(); ++i) locals.emplace(body.formals[i], args[i]);
         for (auto id : body.definitions) compile_definition(bound, id, locals);
-        std::vector<Operand> branches;
-        for (const auto& step : body.syntax->steps) {
-            if (const auto* attempt = std::get_if<Try>(&step)) {
-                auto value = expression(bound, attempt->value, locals);
-                if (node(value).type.kind != Kind::Layout) fail(attempt->value.token, "try 需要列布局");
-                branches.push_back(value);
-            }
-        }
-        auto result = expression(bound, body.syntax->result, locals);
-        if (branches.empty()) return result;
-        if (node(result).type.kind != Kind::Layout) fail(body.syntax->result.token, "含 try 的策略或目标需要返回列布局");
-        branches.push_back(result);
-        return emit(Op::FirstPossible, {Kind::Layout}, at, std::move(branches));
+        return expression(bound, body.syntax->result, locals);
     }
 
     Operand expression(const Binder& bound, const Expr& expr, Values& locals) {
@@ -530,7 +506,7 @@ class Compiler {
             if (ref == bound.references.end()) return builtin_call(*builtin(token.text), token, std::move(args));
             const auto& callee = bound.strategies.at(ref->second);
             if (ref->second == bound.adaptive_id) library_call = token.at;
-            auto result = body(bound, callee, args, token.at);
+            auto result = body(bound, callee, args);
             library_call.reset();
             return {result.node, token.at};
         }
@@ -578,13 +554,7 @@ class Compiler {
         const auto& n = node(ref);
         if (n.op == Op::Median || n.type.kind == Kind::Quotient)
             throw CompileError(ref.at, "估计表达式只能用于块参数，预测的除数须为正整数常量");
-        if (n.op == Op::Constant || n.op == Op::Changes) {
-            const auto& input = node(n.args.front());
-            if (!candidate || input.op != Op::Column || input.column != *candidate)
-                throw CompileError(n.args.front().at, "constant 和 changes 需要当前目标列");
-            return;
-        }
-        if (candidate && n.op != Op::Smallest && n.op != Op::FirstPossible && n.op != Op::Gcd &&
+        if (candidate && n.op != Op::Smallest && n.op != Op::Sparse && n.op != Op::Gcd &&
             n.op != Op::Zigzag && n.op != Op::Bitplane && n.op != Op::Byteplane && n.op != Op::Zstd) {
             const auto target = program.columns[*candidate].type;
             if (!scalar(n.type) || (n.type.kind == Kind::Timestamp && target.kind != Kind::Timestamp))
@@ -613,7 +583,7 @@ public:
         for (auto id : bound.global_definitions) compile_definition(bound, id, globals);
         for (const auto& [target, typed_body] : bound.targets) {
             auto col = schema.at(target->name.text);
-            auto result = body(bound, typed_body, {}, target->name.at);
+            auto result = body(bound, typed_body, {});
             std::set<std::pair<NodeId, bool>> seen;
             check_expression(result, col, seen);
             program.targets.push_back({col, target->name.at, result});
@@ -642,16 +612,12 @@ class PathWalker {
                 else dependencies.try_emplace({n.column, lookback}, ref.at);
                 return true;
             case Op::Parameter:
-                parameters.insert(ref.node);
-                return true;
-            case Op::Constant:
-            case Op::Changes:
+                if (parameters.insert(ref.node).second) result.parameters.push_back(ref.node);
                 return true;
             case Op::History:
                 ++lookback;
                 break;
-            case Op::Smallest:
-            case Op::FirstPossible: {
+            case Op::Smallest: {
                 if (fixed_only && !choices.find(ref)) return false;
                 return walk(choices.require(ref), lookback);
             }
@@ -668,7 +634,6 @@ public:
     std::optional<TargetPath> run() {
         if (!walk(target.result)) return {};
         for (const auto& [key, at] : dependencies) result.dependencies.push_back({key.first, key.second, at});
-        result.parameters.assign(parameters.begin(), parameters.end());
         return std::move(result);
     }
 };

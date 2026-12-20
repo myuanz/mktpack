@@ -32,11 +32,11 @@ void turnover() {
     expect(std::get<Column>(statements[0]).type.text == "timestamp" &&
            !std::get<Column>(statements[2]).scale, "无尺度的列");
     const auto& body = std::get<Target>(statements[6]).body;
-    const auto& k = std::get<Definition>(body.steps.at(0));
+    const auto& k = body.definitions.at(0);
     expect(k.block_parameter && k.name.text == "k" && k.value.token.text == "median", "块参数定义");
     const auto& ratio = k.value.args.at(0).args.at(0);
     expect(ratio.kind == Kind::Divide && ratio.args.at(1).kind == Kind::Multiply, "分母括号");
-    const auto& predicted = std::get<Definition>(body.steps.at(1));
+    const auto& predicted = body.definitions.at(1);
     const auto& parameter = predicted.value.args.at(0).args.at(1);
     expect(!predicted.block_parameter && parameter.kind == Kind::Parameter && parameter.token.text == "k", "块参数引用");
     expect(body.result.kind == Kind::Call && body.result.args.at(1).token.text == "residual", "返回表达式");
@@ -62,7 +62,7 @@ void minute_bars() {
     )");
     const auto& statements = program.statements;
     expect(statements.size() == 9 && std::get<Target>(statements[4]).name.text == "open", "省略列声明");
-    expect(std::get<Target>(statements.back()).body.steps.size() == 2, "分钟成交额局部定义");
+    expect(std::get<Target>(statements.back()).body.definitions.size() == 2, "分钟成交额局部定义");
 }
 
 void sharing() {
@@ -106,32 +106,29 @@ void order_book() {
 void strategies() {
     const auto program = parse(R"(
         adaptive(x, residual) {
-            try constant(x)
             a = smallest[residual, x - x', x]
             b = zigzag(gcd(a))
-            c = smallest[bitplane(b), byteplane(b)]
+            c = smallest[sparse(b), bitplane(b), byteplane(b)]
             return zstd(c)
         }
 
         occasional(x) {
-            try constant(x)
             d = zigzag(gcd(x - x'))
-            dense = zstd(smallest[bitplane(d), byteplane(d)])
-            return smallest[changes(x), dense]
+            return smallest[sparse(d), bitplane(d), byteplane(d)]
         }
 
-        open_interest { return occasional(open_interest) }
+        highest_price { return occasional(highest_price) }
     )");
     const auto& adaptive = std::get<Strategy>(program.statements.at(0));
     expect(adaptive.name.text == "adaptive" && adaptive.parameters.at(1).text == "residual", "策略形参");
-    const auto& steps = adaptive.body.steps;
-    expect(std::get<Try>(steps.at(0)).value.token.text == "constant", "try 顺序");
-    const auto& candidates = std::get<Definition>(steps.at(1)).value;
+    const auto& definitions = adaptive.body.definitions;
+    const auto& candidates = definitions.at(0).value;
     expect(candidates.kind == Kind::Smallest && candidates.args.size() == 3 &&
            candidates.args[0].token.text == "residual" && candidates.args[1].kind == Kind::Subtract &&
            candidates.args[2].token.text == "x", "数值候选顺序");
-    const auto& layout = std::get<Definition>(steps.at(3)).value;
-    expect(layout.args.at(0).token.text == "bitplane" && layout.args.at(1).token.text == "byteplane", "物理排列顺序");
+    const auto& layout = definitions.at(2).value;
+    expect(layout.args.at(0).token.text == "sparse" && layout.args.at(1).token.text == "bitplane" &&
+           layout.args.at(2).token.text == "byteplane", "物理排列顺序");
     expect(std::get<Strategy>(program.statements.at(1)).body.result.kind == Kind::Smallest, "直接返回候选列表");
 }
 
@@ -229,6 +226,8 @@ int main() {
     reject("a=1b=2", 1, 4);
     reject("x {\r\n  return\r\n}", 3, 1);
     reject("x { a=1 }", 1, 9);
+    reject("x { try constant(x) return x }", 1, 9);
+    expect(parse("try { return try }").statements.size() == 1, "try 可作列名");
     reject("x { return 1 return 2 }", 1, 14);
     reject("{ x { return 1 }\n", 2, 1);
     reject("x { return 1 } }", 1, 16);

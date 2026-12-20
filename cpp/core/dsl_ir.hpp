@@ -34,7 +34,7 @@ enum class Op {
     Literal, Column, Parameter, History, Vector,
     Negate, Add, Subtract, Multiply, Divide, Min, Max, Trunc,
     Find, FindNonzero, Get, Round, Median,
-    Smallest, FirstPossible, Constant, Changes, Gcd, Zigzag, Bitplane, Byteplane, Zstd
+    Smallest, Gcd, Zigzag, Sparse, Bitplane, Byteplane, Zstd
 };
 
 struct Operand {

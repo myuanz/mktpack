@@ -1,6 +1,5 @@
 #include "column_codec.hpp"
 #include <algorithm>
-#include <cmath>
 #include <numeric>
 
 namespace mktpack::detail {
@@ -38,23 +37,6 @@ void encode_ratio(Values& values, const Values& volume, int volume_scale, Json& 
     }
 }
 
-// 继续使用原 trade_value schema 的乘数估计，DSL 块参数由写入者提供。
-int64_t estimate_multiplier(const Values& amount, const Values& price, const Values& volume, int scale) {
-    const auto unit = std::pow(10.L, scale);
-    Values samples;
-    for (size_t i = 1; i < amount.size() && samples.size() < 1024; ++i) {
-        const auto dv = Wide(volume[i]) - volume[i - 1];
-        const auto da = Wide(amount[i]) - amount[i - 1];
-        if (dv <= 0 || da <= 0 || price[i] <= 0) continue;
-        const auto rounded = std::round(da * unit / (static_cast<long double>(dv) * price[i]));
-        if (rounded >= 1 && rounded < std::ldexp(1.L, 63)) samples.push_back(static_cast<int64_t>(rounded));
-    }
-    if (samples.empty()) return 1;
-    const auto mid = samples.begin() + samples.size() / 2;
-    std::nth_element(samples.begin(), mid, samples.end());
-    return *mid;
-}
-
 bool has_ohlc(const Columns& columns) {
     return columns.contains("open") && columns.contains("close") &&
            columns.contains("high") && columns.contains("low");
@@ -78,6 +60,11 @@ struct Predictions {
         return scale(p.at("price")) + scale(p.at("volume")) - d.at("scale").get<int>();
     }
 
+    std::string trade_value(const Json& p) const {
+        const auto volume = ref(p.at("volume"));
+        return ref(p.at("price")) + "*(" + volume + "-" + volume + "')";
+    }
+
     std::string vector(const Json& names) const {
         std::string code = "[";
         for (const auto& name : names) {
@@ -98,8 +85,7 @@ struct Predictions {
                    vector(p.at("prices")) + "'," + ref(p.at("price")) + "),0)";
         }
         if (kind == "trade_value") {
-            const auto volume = ref(p.at("volume"));
-            auto amount = ref(p.at("price")) + "*(" + volume + "-" + volume + "')*@multiplier";
+            auto amount = trade_value(p) + "*@multiplier";
             if (predictive_v1) {
                 // v1 只有成交额需要换算尺度。按最多 18 位拆分除数，连续向零取商与一次取商相同。
                 const int diff = trade_scale_diff(d);
@@ -168,9 +154,11 @@ std::string predictive_program(Json& descriptions) {
     for (auto& d : descriptions) {
         const auto x = predictions.ref(d.at("name"));
         const std::string kind = d.at("transform");
+        d["layout"] = "integer";
         if (kind == "constant" || kind == "changes") {
-            d["layout"] = kind;
-            program += x + "{return " + kind + "(" + x + ")}\n";
+            d["nonzero"] = kind == "constant" ? 0 : d.at("changes").get<size_t>();
+            if (kind == "constant") d["factor"] = 1;
+            program += x + "{return sparse(zigzag(gcd(" + x + "-" + x + "')))}\n";
             continue;
         }
         if (kind == "reference") {
@@ -178,7 +166,6 @@ std::string predictive_program(Json& descriptions) {
         }
         if (kind == "trade_value")
             d["parameters"]["multiplier"] = d.at("prediction").value("multiplier", int64_t(1));
-        d["layout"] = "integer";
         program += x + "{return gcd(" + predictions.residual(x, d, kind, true) + ")}\n";
     }
     return program;
@@ -206,43 +193,42 @@ Encoding schema_encoding(const Columns& columns, Json& descriptions, const std::
             if (gcd == 1) break;
         }
     }
+    bool uses_delta = false;
     for (size_t i = 0; i < descriptions.size(); ++i) {
         auto& d = descriptions[i];
         if (d.contains("layout")) continue;
         const std::string name = d.at("name");
         const auto& values = columns.at(name);
-        const auto first = std::adjacent_find(values.begin(), values.end(), std::not_equal_to<>());
-        constants[i] = first == values.end();
+        constants[i] = std::adjacent_find(values.begin(), values.end(), std::not_equal_to<>()) == values.end();
         if (specified[i]) continue;
-        if (d.contains("scale_group") && !constants[i]) d["factor"] = factors.at(d.at("scale_group"));
-        auto& options = result.columns[name];
         const auto x = predictions.ref(name);
-        std::string residual = x + "-" + x + "'";
+        const auto delta = x + "-" + x + "'";
+        if (constants[i]) {
+            result.program += x + "{return sparse(zigzag(" + delta + "))}\n";
+            continue;
+        }
+        if (d.contains("scale_group")) d["factor"] = factors.at(d.at("scale_group"));
+        std::string parameters;
+        std::string residual = delta;
         if (d.contains("prediction")) {
-            auto& p = d.at("prediction");
+            const auto& p = d.at("prediction");
             const std::string kind = p.at("kind");
             residual = predictions.residual(x, d, kind, false);
-            if (kind == "trade_value" && !constants[i]) {
-                const std::string price = p.at("price"), volume = p.at("volume");
-                options.parameters["multiplier"] = p.contains("multiplier") ? p.at("multiplier").get<int64_t>() :
-                    estimate_multiplier(values, columns.at(price), columns.at(volume), predictions.trade_scale_diff(d));
-                p.erase("multiplier");
+            if (kind == "trade_value") {
+                if (p.contains("multiplier")) result.columns[name].parameters["multiplier"] = p.at("multiplier");
+                else parameters = "@multiplier=median(round((" + delta + ")/(" + predictions.trade_value(p) + "))) ";
             }
         } else if (ohlc && name == "open") residual = x + "-" + predictions.ref("close") + "'";
         else if (ohlc && name == "high") residual = x + "-max(" + predictions.ref("open") + "," + predictions.ref("close") + ")";
         else if (ohlc && name == "low") residual = "min(" + predictions.ref("open") + "," + predictions.ref("close") + ")-" + x;
 
-        auto expression = "adaptive(" + x + "," + residual + ")";
-        if (residual == x + "-" + x + "'") {
-            const auto limit = values.size() / 32;
-            size_t changes = 0;
-            for (auto it = first; it != values.end() && changes <= limit; ++it)
-                if (it + 1 != values.end() && *it != it[1]) ++changes;
-            options.layouts = {changes && changes <= limit ? 0u : 1u};
-            expression = "smallest[changes(" + x + ")," + expression + "]";
-        }
-        result.program += x + "{return " + expression + "}\n";
+        if (residual == delta) {
+            uses_delta = true;
+            result.program += x + "{return d(" + x + ")}\n";
+        } else result.program += x + "{" + parameters + "return adaptive(" + x + "," + residual + ")}\n";
     }
+    // 没有额外预测的目标只试一遍差分。
+    if (uses_delta) result.program += "d(x){b=zigzag(gcd(smallest[x-x',x])) return zstd(smallest[sparse(b),bitplane(b),byteplane(b)])}\n";
     return result;
 }
 }

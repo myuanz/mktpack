@@ -73,19 +73,16 @@ Operand peel(const ProgramIR& program, const detail::PathChoices& choices, Opera
         const auto& n = program.nodes[ref.node];
         switch (n.op) {
             case Op::Smallest:
-            case Op::FirstPossible:
                 ref = choices.require(ref);
                 break;
             case Op::Gcd:
             case Op::Zigzag:
+            case Op::Sparse:
             case Op::Bitplane:
             case Op::Byteplane:
             case Op::Zstd:
                 ref = n.args.front();
                 break;
-            case Op::Constant:
-            case Op::Changes:
-                throw CandidateError(CandidateIssue::NotNumeric, ref.at, "所选布局不使用数值残差");
             default:
                 return ref;
         }
@@ -242,6 +239,36 @@ public:
     Number aligned(Operand ref, std::size_t result_scale, std::size_t history = 0, std::size_t element = 0) const {
         return upscale(eval<Number>(ref, history, element), scale(ref), result_scale, ref.at);
     }
+
+    std::int64_t positive_ratio(Operand numerator, Operand denominator) const {
+        const auto a = eval<Wide>(numerator, 0);
+        const auto b = eval<Wide>(denominator, 0);
+        if (a <= 0 || b <= 0) return 0;
+        auto quotient = a / b;
+        if (scale(numerator) > scale(denominator)) {
+            const auto tenths = downscale(quotient, scale(numerator), scale(denominator) + 1);
+            quotient = tenths / 10 + (tenths % 10 >= 5);
+        } else {
+            auto remainder = a % b;
+            // 逐位取商，余数用无符号数累加，避免放大分子或余数时溢出。
+            for (auto i = scale(numerator); i < scale(denominator); ++i) {
+                if (quotient > INT64_MAX) return 0;
+                quotient *= 10;
+                unsigned __int128 next = 0;
+                for (int j = 0; j < 10; ++j) {
+                    next += remainder;
+                    if (next >= static_cast<unsigned __int128>(b)) {
+                        next -= b;
+                        ++quotient;
+                    }
+                }
+                remainder = next;
+            }
+            if (quotient > INT64_MAX) return 0;
+            quotient += remainder >= b - remainder;
+        }
+        return quotient <= INT64_MAX ? std::int64_t(quotient) : 0;
+    }
 };
 }
 
@@ -276,6 +303,51 @@ NumericPlan::NumericPlan(const ProgramIR& program, const TargetIR& target, std::
                           left ? Adjustment::Subtract : Adjustment::ReverseSubtract, n.args[left ? 1 : 0]});
         ref = n.args[left ? 0 : 1];
     }
+}
+
+bool NumericPlan::is_delta() const {
+    if (steps_.size() != 1 || steps_.front().op != Adjustment::Subtract) return false;
+    const auto& prediction = program_->nodes[peel(*program_, choices_, steps_.front().prediction).node];
+    if (prediction.op != Op::History) return false;
+    const auto& input = program_->nodes[peel(*program_, choices_, prediction.args.front()).node];
+    return input.op == Op::Column && input.column == path_.column;
+}
+
+BlockParameters NumericPlan::bind(std::size_t rows, const ColumnReader& read,
+                                  const std::map<std::string, std::int64_t>& overrides) const {
+    const auto& nodes = program_->nodes;
+    BlockParameters values;
+    auto resolve = [&](auto&& self, NodeId id) -> void {
+        if (values.contains(id)) return;
+        const auto& node = nodes[id];
+        if (auto it = overrides.find(node.parameter); it != overrides.end()) {
+            values[id] = it->second;
+            return;
+        }
+        if (node.args.empty()) throw CandidateError(CandidateIssue::MissingParameter, node.at, "缺少块参数 @" + node.parameter);
+        const auto definition = node.args.front();
+        const auto& median = nodes[definition.node];
+        if (median.op == Op::Literal) return;
+        const auto& round = nodes[median.args.front().node];
+        const auto& ratio = nodes[round.args.front().node];
+        const auto path = detail::target_path(*program_, {path_.column, node.at, definition}, choices_);
+        for (const auto parameter : path.parameters) self(self, parameter);
+        std::vector<std::int64_t> samples;
+        for (auto row = path.lookback; row < rows && samples.size() < 1024; ++row) {
+            try {
+                const Evaluator eval(*program_, choices_, row, read, values);
+                const auto sample = eval.positive_ratio(ratio.args[0], ratio.args[1]);
+                if (sample) samples.push_back(sample);
+            } catch (const CandidateError& error) {
+                if (error.issue != CandidateIssue::MathOverflow) throw;
+            }
+        }
+        const auto mid = samples.begin() + samples.size() / 2;
+        if (!samples.empty()) std::nth_element(samples.begin(), mid, samples.end());
+        values[id] = samples.empty() ? 1 : *mid;
+    };
+    for (auto id : path_.parameters) resolve(resolve, id);
+    return values;
 }
 
 std::int64_t NumericPlan::run(std::int64_t input, std::size_t row, const ColumnReader& read,

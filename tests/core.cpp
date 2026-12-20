@@ -118,7 +118,9 @@ int main() {
         sparse.columns["value"].push_back(level);
     }
     const auto rare=encode(sparse);
-    expect(info(rare)["columns"][1]["layout"]=="changes","稀疏变更未压缩");
+    const auto layout=info(rare)["columns"][1];
+    expect(layout["layout"]=="integer" && layout.at("nonzero")>0 && layout.at("nonzero")<30000/32,
+           "稀疏变更未压缩");
     expect(decode(rare).columns==sparse.columns,"稀疏变更往返错误");
 
     auto empty=table;

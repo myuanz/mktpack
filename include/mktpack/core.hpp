@@ -19,15 +19,17 @@ using Json=nlohmann::json;
 using Columns=std::map<std::string,std::vector<int64_t>>;
 struct Table { Columns columns; Json schema=Json::object(); Json metadata=Json::object(); };
 // 选中路径按从外到内、从左到右的顺序指定分支，编号从 0 起，共享节点只填一次。
-// 未指定时优先首项，共享整数流的位平面与字节平面比较压缩长度。
+// 指定的前缀固定，余下分支按预算选择。
 struct ColumnEncoding {
     std::vector<std::size_t> candidates; // 数值 smallest
     std::vector<std::size_t> layouts;    // 物理排列和布局 smallest
-    std::map<std::string,int64_t> parameters; // 参数名省略 @，估计式暂由调用者提供结果
+    std::map<std::string,int64_t> parameters; // 参数名省略 @，优先于程序中的默认值和估计式
 };
+enum class SearchBudget { Fast, Balanced, Exhaustive };
 struct Encoding {
     std::string program;
     std::map<std::string,ColumnEncoding> columns;
+    SearchBudget budget = SearchBudget::Balanced;
 };
 std::vector<uint8_t> encode(const Table& table,const Encoding& encoding={});
 std::vector<uint8_t> encode(Table&& table,const Encoding& encoding={});
