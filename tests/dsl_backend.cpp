@@ -1,0 +1,209 @@
+#include "column_codec.hpp"
+#include "dsl_backend.hpp"
+#include <bit>
+#include <cstdlib>
+#include <iostream>
+
+namespace {
+using namespace mktpack;
+using dsl::Backend;
+using dsl::execution_stats;
+
+void expect(bool ok, const char* reason) {
+    if (!ok) throw std::runtime_error(reason);
+}
+
+Backend select_backend(const char* name) {
+#ifdef _WIN32
+    _putenv_s("MKTPACK_BACKEND", name);
+#else
+    setenv("MKTPACK_BACKEND", name, 1);
+#endif
+    execution_stats = {};
+    return dsl::backend();
+}
+
+Table sample(size_t n, int64_t initial) {
+    Table table;
+    table.metadata = {{"symbol", "TEST"}};
+    for (auto name : {"time", "a", "b", "c", "d", "p", "v", "x", "amount", "wide", "deep", "q1", "q2", "p1", "p2"}) {
+        auto& values = table.columns[name];
+        table.schema[name] = {{"type", "integer"}};
+        uint64_t seed = uint64_t(initial) + table.columns.size();
+        for (size_t i = 0; i < n; ++i) {
+            seed = seed * 6364136223846793005ULL + 1;
+            values.push_back(std::bit_cast<int64_t>(seed));
+        }
+    }
+    table.schema["time"] = {{"type", "timestamp"}};
+    table.schema["p"] = {{"type", "real"}, {"scale", 3}};
+    table.schema["amount"] = {{"type", "real"}, {"scale", 2}};
+    for (size_t i = 0; i < n; ++i) {
+        table.columns["time"][i] = initial + int64_t(i / 2);
+        table.columns["p"][i] = i == 9 ? INT64_MIN : 12345 - int64_t(i) * 17;
+        table.columns["v"][i] = i * 3;
+        table.columns["wide"][i] = i % 2 ? 0 : INT64_MIN;
+        table.columns["p1"][i] = i % 4;
+        table.columns["p2"][i] = (i + 1) % 5;
+    }
+    return table;
+}
+
+Encoding options(int64_t k) {
+    Encoding encoding{R"(
+        time {return time - time'}
+        a {return a - a'}
+        b {return b - 2*b' + b''}
+        c {return c - d' - a}
+        d {return d - c - a''}
+        p {return p}
+        v {return v - a'}
+        x {return @k - (x - min(a,b)*max(c,d)) + (-v)}
+        amount {return amount - amount' - trunc(p*(v-v')*@k,2)}
+        wide {return gcd(wide)}
+        p1 {return p1}
+        p2 {return p2}
+        prices = [p1,p2]
+        sizes = [q1,q2]
+        q1 {return q1 - get(sizes',find_nonzero(prices',p1),0)}
+        q2 {return q2 - get(sizes',find(prices',p2),0)}
+    )"};
+    std::string expr = "@k";
+    for (int i = 0; i < 40; ++i) expr = "a-a*(" + expr + ")";
+    encoding.program += "deep {return deep - (" + expr + ")}";
+    for (auto name : {"x", "deep", "amount"}) encoding.columns[name].parameters["k"] = k;
+    return encoding;
+}
+
+void check_runs(Backend backend, size_t rows, bool reading) {
+    const auto& s = execution_stats;
+    if (backend == Backend::Interpreter) {
+        expect(!(s.scalar_rows || s.vector_rows || s.residual_rows || s.compilations), "解释器应独立运行");
+        return;
+    }
+    if (!rows) return;
+    if (rows >= 4) {
+        expect(s.scalar_rows, "未运行标量 JIT");
+        expect(s.match_rows == (rows - 1) * (reading ? 1 : 2), "盘口换档未进入 JIT");
+    }
+    if (backend == Backend::Avx2 && rows >= 4) {
+        expect(s.vector_rows, "未运行向量循环");
+        if (reading) expect(s.residual_rows, "未运行向量残差恢复");
+    } else expect(!s.vector_rows && !s.residual_rows, "标量路径未隔离");
+}
+
+void differential(size_t rows, int64_t k, bool reuse = false) {
+    auto table = sample(rows, k);
+    auto encoding = options(k);
+    expect(select_backend("interpreter") == Backend::Interpreter, "无法强制解释器");
+    const auto bytes = encode(table, encoding);
+    const auto reference = decode(bytes);
+    expect(reference.columns == table.columns, "解释器往返失败");
+    check_runs(Backend::Interpreter, rows, true);
+    for (auto name : {"jit", "auto"}) {
+        const auto mode = select_backend(name);
+#ifdef MKTPACK_X86_JIT
+        const bool avx = std::string_view(name) == "auto" && __builtin_cpu_supports("avx2");
+        expect(mode == (avx ? Backend::Avx2 : Backend::Jit), "未选中请求的后端");
+#else
+        expect(mode == Backend::Interpreter, "解释器独立构建选择了 JIT");
+#endif
+        expect(encode(table, encoding) == bytes, "编码字节不同");
+        check_runs(mode, rows, false);
+        if (reuse) expect(!execution_stats.compilations, "更换参数与输入后编码未复用");
+        execution_stats = {};
+        const auto output = decode(bytes);
+        expect(output.columns == table.columns && output.schema == reference.schema &&
+               output.metadata == reference.metadata, "整表恢复不同");
+        check_runs(mode, rows, true);
+        if (reuse) expect(!execution_stats.compilations, "更换参数与输入后解码未复用");
+        execution_stats = {};
+        expect(decode(bytes, {"q2"}).columns == Columns{{"q2", table.columns.at("q2")}}, "盘口投影不同");
+        if (mode != Backend::Interpreter && rows)
+            expect(execution_stats.match_rows == rows - 1, "单列投影未运行盘口循环");
+        for (std::string column : {"x", "deep", "amount", "c", "wide"}) {
+            execution_stats = {};
+            expect(decode(bytes, {column}).columns == Columns{{column, table.columns.at(column)}}, "单列投影不同");
+            if (column == "deep" && mode != Backend::Interpreter && rows > 2) {
+                // 投影只恢复 a 的一阶差分和这个 40 层表达式。
+                const auto wide = mode == Backend::Avx2 ? (rows / 4 + (rows - 1) / 4) * 4 : 0;
+                expect(execution_stats.vector_rows == wide && execution_stats.scalar_rows == 2 * rows - 1 - wide,
+                       "深表达式与向量尾部未进入预期后端");
+            }
+        }
+    }
+}
+
+void arithmetic() {
+    auto table = sample(1031, 17);
+    table.columns["a"][0] = INT64_MAX;
+    table.columns["a"][1] = INT64_MIN;
+    Encoding encoding{R"(
+        a {return a}
+        b {return b - max(a+a,1)}
+        c {return c - (a*3)/3}
+        x {return adaptive(x,x-2*x'+x'')}
+        d {return d - a' - round(p)}
+        amount {return amount - trunc(p/2,2) - v}
+        deep {return deep - b' - a}
+    )"};
+    for (auto budget : {SearchBudget::Fast, SearchBudget::Balanced, SearchBudget::Exhaustive}) {
+        encoding.budget = budget;
+        select_backend("interpreter");
+        auto bytes = encode(table, encoding);
+        for (auto name : {"jit", "auto"}) {
+            select_backend(name);
+            expect(encode(table, encoding) == bytes && decode(bytes).columns == table.columns,
+                   "数学值、回退或分段抽样不一致");
+        }
+    }
+}
+
+void legacy() {
+    Json header{{"version", 1}, {"rows", 7}, {"codec", "predictive"}, {"metadata", Json::object()}};
+    std::vector<detail::Bytes> streams;
+    for (auto name : {"base", "x"}) {
+        const bool base = std::string_view(name) == "base";
+        Json d{{"name", name}, {"type", "integer"}, {"scale", 0}, {"first", base ? 10 : 77},
+               {"factor", base ? INT64_MIN : (int64_t(1) << 42) + 3}, {"transform", base ? "direct" : "reference"}};
+        if (!base) d["prediction"] = {{"column", "base"}};
+        auto [payload, packing] = detail::pack({5, 0, 2, 2, 0, 0, 2});
+        streams.emplace_back(std::move(payload));
+        d.update(packing);
+        header["columns"].push_back(std::move(d));
+    }
+    const auto bytes = detail::assemble(header, streams);
+    select_backend("interpreter");
+    const auto expected = decode(bytes);
+    for (auto name : {"jit", "auto"}) {
+        const auto mode = select_backend(name);
+        expect(decode(bytes).columns == expected.columns, "v1 整表不一致");
+        execution_stats = {};
+        expect(decode(bytes, {"x"}).columns == Columns{{"x", expected.columns.at("x")}}, "v1 投影不一致");
+        if (mode == Backend::Avx2)
+            expect(execution_stats.vector_rows && execution_stats.residual_rows == 8, "v1 SIMD 未执行");
+        if (mode == Backend::Jit) expect(execution_stats.scalar_rows, "v1 JIT 未执行");
+    }
+    for (__int128 k : {__int128(INT64_MIN), __int128(1) << 63, __int128(-1), __int128(1) << 48}) {
+        const uint64_t values[] = {0, 0, detail::zz(INT64_MIN), 0, 0};
+        int64_t out[5];
+        bool failed = false;
+        try {
+            dsl::restore_residuals(dsl::backend(), values, out, 5, k);
+        } catch (const std::runtime_error&) {
+            failed = true;
+        }
+        expect(failed, "残差乘以因数溢出未报错");
+    }
+}
+}
+
+int main() {
+    differential(31, 7);
+    differential(29, -13, true);
+    for (size_t i = 0; i <= 12; ++i) differential(i, 1);
+    arithmetic();
+    legacy();
+    const auto mode = select_backend("auto");
+    std::cout << "后端 " << (mode == Backend::Avx2 ? "AVX2" : mode == Backend::Jit ? "JIT" : "解释器") << '\n';
+}

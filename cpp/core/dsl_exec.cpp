@@ -317,6 +317,14 @@ bool NumericPlan::is_delta() const {
     return input.op == Op::Column && input.column == path_.column;
 }
 
+bool NumericPlan::shares_prediction() const {
+    return std::any_of(steps_.begin(), steps_.end(), [](const auto& step) { return bool(step.shared); });
+}
+
+std::int64_t NumericPlan::parameter(Operand ref, const BlockParameters& parameters) const {
+    return parameter_value(*program_, ref, parameters);
+}
+
 BlockParameters NumericPlan::bind(std::size_t rows, const ColumnReader& read,
                                   const std::map<std::string, std::int64_t>& overrides) const {
     const auto& nodes = program_->nodes;
@@ -376,7 +384,7 @@ void NumericPlan::share_predictions(SharedPredictions& cache, const BlockParamet
             if (!visited.insert(ref.node).second) return;
             const auto& n = nodes[ref.node];
             if (n.op == Op::Parameter) {
-                bindings.push_back(parameter_value(*program_, ref, parameters));
+                bindings.push_back(parameter(ref, parameters));
             } else if (n.op == Op::Smallest) {
                 const auto chosen = choices_.require(ref);
                 bindings.push_back(chosen.node);

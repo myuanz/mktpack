@@ -32,6 +32,7 @@ class SharedPredictions {
 
 // 引用编译后的程序。调用方负责按 path().lookback 处理块首的字面初值。
 class NumericPlan {
+    friend class Lowering;
     enum class Adjustment { Add, Subtract, ReverseSubtract };
     struct Step {
         Adjustment op;
@@ -46,6 +47,7 @@ class NumericPlan {
     std::vector<Step> steps_;
 
     NumericPlan(const ProgramIR& program, const TargetIR& target, std::span<const Choice> choices);
+    std::int64_t parameter(Operand ref, const BlockParameters& parameters) const;
     std::int64_t run(std::int64_t input, std::size_t row, const ColumnReader& read,
                      const BlockParameters& parameters, bool inverse) const;
 
@@ -55,7 +57,9 @@ public:
 
     const TargetPath& path() const { return path_; }
     Operand residual() const { return residual_; }
+    bool is_direct() const { return steps_.empty(); }
     bool is_delta() const;
+    bool shares_prediction() const;
     BlockParameters bind(std::size_t rows, const ColumnReader& read,
                          const std::map<std::string, std::int64_t>& overrides) const;
     void share_predictions(SharedPredictions& cache, const BlockParameters& parameters, std::size_t write_rows = 0);

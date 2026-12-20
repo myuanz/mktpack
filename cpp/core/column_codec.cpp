@@ -1,5 +1,5 @@
 #include "column_codec.hpp"
-#include "dsl_exec.hpp"
+#include "dsl_backend.hpp"
 #include <algorithm>
 #include <bit>
 #include <exception>
@@ -137,7 +137,9 @@ struct Search {
     const ProgramIR& ir;
     const TargetIR& target;
     const ColumnEncoding& options;
-    const Values& values;
+    std::span<const int64_t> values;
+    Inputs input;
+    Backend mode;
     const ColumnReader& read;
     SharedPredictions& predictions;
     const Json& description;
@@ -183,9 +185,16 @@ struct Search {
         U stream;
         stream.reserve(sample ? 1024 : values.size() - prefix);
         auto append = [&](size_t begin, size_t end) {
-            for (size_t i = std::max(prefix, begin); i < end; ++i) {
-                const auto r = plan.numeric->encode(values[i], i, read, plan.parameters);
-                stream.push_back(uint64_t(r));
+            begin = std::max(prefix, begin);
+            if (begin >= end) return;
+            const auto start = stream.size();
+            stream.resize(start + (end - begin));
+            const Run run{*plan.numeric, plan.parameters, stream.data() + start};
+            auto i = plan.numeric->shares_prediction() ? begin : execute(mode, {&run, 1}, input, begin, end, false);
+            for (; i < end; ++i)
+                stream[start + (i - begin)] = uint64_t(plan.numeric->encode(values[i], i, read, plan.parameters));
+            for (auto bits : std::span(stream).subspan(start)) {
+                const auto r = std::bit_cast<int64_t>(bits);
                 nonzero += r != 0;
                 if (divisor != 1) divisor = std::gcd(divisor, r < 0 ? 0 - uint64_t(r) : uint64_t(r));
             }
@@ -199,7 +208,10 @@ struct Search {
         } else append(prefix, values.size());
         if (!divisor) divisor = 1;
         d["factor"] = divisor;
-        for (auto& bits : stream) bits = zz(int64_t(__int128(std::bit_cast<int64_t>(bits)) / divisor));
+        for (auto& bits : stream) {
+            const auto value = std::bit_cast<int64_t>(bits);
+            bits = zz(divisor == 1 ? value : int64_t(__int128(value) / divisor));
+        }
         return stream;
     }
 
@@ -347,6 +359,7 @@ struct Program {
     ProgramIR explicit_ir, defaults;
     std::vector<Plan> plans;
     Indices order;
+    Backend mode = backend();
 
     Program(Json& header, const Encoding* encoding, const Columns* columns, std::vector<Bytes>* payload,
             const std::vector<std::string>* requested = nullptr) {
@@ -367,16 +380,16 @@ struct Program {
         for (const auto& target : explicit_ir.targets) targets[target.column] = &target;
         std::vector<bool> constants(count);
         Encoding fallback;
-        std::vector<const Values*> input;
+        std::vector<const int64_t*> data;
         if (encoding) {
             for (const auto& [name, option] : encoding->columns)
                 check(ids.contains(name) && targets[ids.at(name)], "固定选择需要指定编码目标");
             const std::vector<bool> specified(targets.begin(), targets.end());
             fallback = schema_encoding(*columns, descriptions, specified, constants);
             source["defaults"] = fallback.program;
-            for (const auto& [name, values] : *columns) input.push_back(&values);
+            for (const auto& [name, values] : *columns) data.push_back(values.data());
         }
-        const ColumnReader read = [&](size_t col, size_t row) { return (*input[col])[row]; };
+        const ColumnReader read = [&](size_t col, size_t row) { return data[col][row]; };
         for (size_t i = 0; i < count; ++i) inputs[i].name = "c" + std::to_string(i);
         defaults = dsl::detail::compile_ir(parse(source.at("defaults").get_ref<const std::string&>()), inputs);
         for (const auto& target : defaults.targets) {
@@ -404,7 +417,8 @@ struct Program {
                     const auto& name = explicit_ir.columns[id].name;
                     const auto& config = plan.schema_target ? fallback : *encoding;
                     const auto& options = config.columns.contains(name) ? config.columns.at(name) : empty;
-                    Search search{ir, *target, options, *input[id], read, predictions, d, constants[id], plan.schema_target};
+                    Search search{ir, *target, options, {data[id], rows}, data, mode, read,
+                                  predictions, d, constants[id], plan.schema_target};
                     auto chosen = search.run(encoding->budget);
                     plan = std::move(chosen.plan);
                     d = std::move(chosen.description);
@@ -450,7 +464,7 @@ struct Program {
 };
 
 // 稀疏的一阶差分可逐段填充，其余残差留给逐行求逆。
-bool decode_stream(const Plan& plan, ByteSpan bytes, Values& values, const Json& d, bool predictive_v1) {
+bool decode_stream(const Plan& plan, ByteSpan bytes, Values& values, const Json& d, bool predictive_v1, Backend mode) {
     const size_t rows = values.size();
     // v1 的稠密流含首行占位，原值来自 first，连 direct 和 reference 也如此。
     const auto prefix = predictive_v1 && !plan.sparse ? 0 : plan.prefix(rows);
@@ -478,8 +492,9 @@ bool decode_stream(const Plan& plan, ByteSpan bytes, Values& values, const Json&
     if (!predictive_v1)
         check(divisor && divisor <= (uint64_t(1) << 63) && (plan.normalize || divisor == 1), "整数流因数错误");
     if (!plan.sparse) {
-        for (size_t i = predictive_v1 ? 1 : 0; i < count; ++i)
-            values[prefix + i] = checked(__int128(unzz(stream[i])) * divisor);
+        const size_t skip = predictive_v1 ? 1 : 0;
+        if (skip < count)
+            restore_residuals(mode, stream + skip, values.data() + prefix + skip, count - skip, divisor);
         return true;
     }
 
@@ -501,6 +516,89 @@ bool decode_stream(const Plan& plan, ByteSpan bytes, Values& values, const Json&
     }
     if (delta && next < rows) std::fill(values.begin() + next, values.end(), values[next - 1]);
     return !delta;
+}
+
+// 对同行和历史依赖一起求强连通分量。组间整列恢复，组内保留原有同行拓扑序。
+std::vector<Indices> groups(const Program& program, const Indices& restore) {
+    if (program.mode == Backend::Interpreter) return {restore};
+    const auto count = program.plans.size();
+    Indices number(count), low(count), component(count), stack, shared;
+    std::vector<bool> active(count);
+    for (auto id : restore) {
+        active[id] = true;
+        const auto& plan = program.plans[id];
+        if (plan.numeric && plan.numeric->shares_prediction()) shared.push_back(id);
+    }
+    size_t next = 0, group = 0;
+    auto visit = [&](auto&& self, size_t id) -> void {
+        number[id] = low[id] = ++next;
+        stack.push_back(id);
+        auto edge = [&](size_t other) {
+            if (!active[other]) return;
+            if (!number[other]) {
+                self(self, other);
+                low[id] = std::min(low[id], low[other]);
+            } else low[id] = std::min(low[id], number[other]);
+        };
+        const auto& plan = program.plans[id];
+        if (plan.ratio) edge(plan.ratio->column);
+        else {
+            for (const auto& dep : plan.numeric->path().dependencies) edge(dep.column);
+            // 共享预测的消费者在同一行复用解释器缓存。
+            if (plan.numeric->shares_prediction()) {
+                if (id == shared.front()) for (auto other : shared) edge(other);
+                else edge(shared.front());
+            }
+        }
+        if (low[id] != number[id]) return;
+        for (;;) {
+            const auto top = stack.back();
+            stack.pop_back();
+            component[top] = group;
+            active[top] = false;
+            if (top == id) break;
+        }
+        ++group;
+    };
+    for (auto id : restore) if (!number[id]) visit(visit, id);
+    std::vector<Indices> result(group);
+    for (auto id : restore) result[component[id]].push_back(id);
+    return result;
+}
+
+void restore_columns(const Program& program, const Indices& restore, const std::vector<Values*>& output,
+                     size_t first, size_t rows) {
+    std::vector<const int64_t*> data(output.size());
+    for (auto id : program.order) data[id] = output[id]->data();
+    const ColumnReader read = [&](size_t col, size_t row) { return data[col][row]; };
+    for (const auto& group : groups(program, restore)) {
+        auto interpret = [&](size_t begin, size_t end) {
+            for (auto row = begin; row < end; ++row) {
+                for (auto id : group) {
+                    const auto& plan = program.plans[id];
+                    auto& value = (*output[id])[row];
+                    if (plan.ratio) value = checked(__int128(value) * read(plan.ratio->column, row));
+                    else if (row >= plan.numeric->path().lookback)
+                        value = plan.numeric->decode(value, row, read, plan.parameters);
+                }
+            }
+        };
+        auto begin = first;
+        for (auto id : group) begin = std::max(begin, program.plans[id].prefix(rows));
+        std::vector<Run> runs;
+        for (auto id : group) {
+            const auto& plan = program.plans[id];
+            if (plan.ratio || plan.numeric->shares_prediction()) break;
+            runs.push_back({*plan.numeric, plan.parameters, output[id]->data() + begin});
+        }
+        if (runs.size() != group.size()) {
+            interpret(first, rows);
+            continue;
+        }
+        // 同组各列可能有不同数量的初值。
+        if (group.size() > 1) interpret(first, begin);
+        interpret(execute(program.mode, runs, data, begin, rows, true), rows);
+    }
 }
 }
 
@@ -537,7 +635,9 @@ Table decode_columns(ByteSpan bytes, Json& header, size_t offset, const std::vec
         auto& values = plan.selected ? table.columns[name] : scratch.emplace_back();
         values.resize(rows);
         output[id] = &values;
-        if (decode_stream(plan, bytes, values, d, predictive_v1)) restore.push_back(id);
+        if (decode_stream(plan, bytes, values, d, predictive_v1, program.mode) &&
+            (!plan.numeric || !plan.numeric->is_direct()) && plan.prefix(rows) < rows &&
+            (!predictive_v1 || rows > 1)) restore.push_back(id);
         if (!plan.selected) continue;
         auto& spec = table.schema[name];
         spec = {{"type", decimal_as_real(d.at("type"))}, {"scale", d.at("scale")}};
@@ -550,17 +650,7 @@ Table decode_columns(ByteSpan bytes, Json& header, size_t offset, const std::vec
             spec["reference"] = d.at("reference");
         }
     }
-    const ColumnReader read = [&](size_t col, size_t row) { return (*output[col])[row]; };
-    for (size_t row = predictive_v1 ? 1 : 0; row < rows && !restore.empty(); ++row) {
-        for (auto id : restore) {
-            const auto& plan = program.plans[id];
-            auto& value = (*output[id])[row];
-            if (plan.numeric && row >= plan.numeric->path().lookback)
-                value = plan.numeric->decode(value, row, read, plan.parameters);
-            else if (plan.ratio)
-                value = checked(__int128(value) * read(plan.ratio->column, row));
-        }
-    }
+    if (!restore.empty()) restore_columns(program, restore, output, predictive_v1 ? 1 : 0, rows);
     return table;
 }
 }

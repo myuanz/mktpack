@@ -1,4 +1,5 @@
 #include "column_codec.hpp"
+#include "dsl_backend.hpp"
 #include "header_dict.hpp"
 #include <zstd.h>
 #include <algorithm>
@@ -351,7 +352,7 @@ static Table decode_selected(ByteSpan bytes,const std::vector<std::string>* requ
         } else if (centered) {
             for (size_t i=0;i<rows;++i) values[i]=unzz(stream[i])+500;
         } else {
-            for (size_t i=0;i<rows;++i) values[i]=unzz(stream[i]);
+            dsl::restore_residuals(dsl::backend(),stream,values.data(),rows,1);
         }
         if (descriptor.at("transform")=="delta" && rows) {
             values.front()=descriptor.at("first");

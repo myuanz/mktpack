@@ -1,6 +1,19 @@
 include("${CMAKE_CURRENT_LIST_DIR}/CPM.cmake")
 set(CPM_DOWNLOAD_ALL ON)
 
+option(MKTPACK_ENABLE_JIT "启用 x86-64 JIT 和 AVX2" ON)
+if(MKTPACK_ENABLE_JIT AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
+   (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+  CPMAddPackage(
+    NAME xbyak
+    VERSION 7.23
+    URL https://codeload.github.com/herumi/xbyak/tar.gz/refs/tags/v7.23
+    URL_HASH SHA256=7477958a0fd4fcee7d8691ba0a2e0584b76bcfed2e12157e3985d8eff280fe22
+    DOWNLOAD_ONLY YES
+  )
+  set(MKTPACK_X86_JIT ON)
+endif()
+
 CPMAddPackage(
   NAME zstd
   VERSION 1.5.7
