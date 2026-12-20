@@ -1,6 +1,8 @@
 sync:
     uv sync
 
+import? ".mktpack-local/bench.just"
+
 build:
     cmake -S . -B build/cli -DMKTPACK_BUILD_PYTHON=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
     cmake --build build/cli -j4

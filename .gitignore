@@ -4,6 +4,7 @@
 *.egg-info/
 __pycache__/
 .pytest_cache/
+/.agents/skills/bench-dsl/
 validation/generated/
 validation/source/
 validation/output/
