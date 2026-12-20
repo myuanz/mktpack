@@ -9,6 +9,23 @@ test: build
     uv run pytest -q
     ctest --test-dir build/cli --output-on-failure
 
+test-win:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    wine=$(command -v wine) || { printf '%s\n' '运行 test-win 需要 Wine' >&2; exit 1; }
+    dir=build/test-win
+    export WINEPREFIX="$PWD/$dir/wine"
+    export WINEDEBUG="${WINEDEBUG:--all}"
+    export CPM_SOURCE_CACHE="${CPM_SOURCE_CACHE:-$HOME/.cache/CPM}"
+    cmake -S . -B "$dir" \
+        -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/windows-mingw.cmake" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CROSSCOMPILING_EMULATOR="$wine" \
+        -DCMAKE_EXE_LINKER_FLAGS=-static \
+        -DMKTPACK_BUILD_PYTHON=OFF -DMKTPACK_BUILD_PORT=OFF -DMKTPACK_BUILD_TESTS=ON
+    cmake --build "$dir" -j4
+    ctest --test-dir "$dir" --output-on-failure --no-tests=error
+
 wheel: manylinux-whl win-whl
 
 manylinux-whl:
