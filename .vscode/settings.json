@@ -1,4 +1,10 @@
 {
+    "C_Cpp.default.compileCommands": "${workspaceFolder}/build/cli/compile_commands.json",
+    "C_Cpp.default.includePath": [
+        "${workspaceFolder}/include",
+        "${workspaceFolder}/cpp/core",
+        "${workspaceFolder}/build/cli/generated"
+    ],
     "C_Cpp.default.browse.path": [
         "${workspaceFolder}/cpp",
         "${workspaceFolder}/include",
