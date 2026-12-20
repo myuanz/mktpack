@@ -247,16 +247,140 @@ void invalid_block() {
     reject([&] { decode(bytes); });
 }
 
-void legacy() {
-    // 独立构造无 column_version 的存量头和带首行占位的载荷。
-    auto [frame, descriptor] = detail::pack({0, 0, 4});
-    descriptor.update({{"name", "time"}, {"type", "timestamp"}, {"first", 10}, {"transform", "delta"}, {"factor", 1}});
-    Json header = {{"version", 1}, {"rows", 3}, {"metadata", Json::object()}, {"columns", Json::array({descriptor})}};
-    for (int i = 0; i < 2; ++i) {
-        const auto bytes = plain_header(header, frame);
-        expect(decode(bytes).columns.at("time") == Values{10, 10, 12}, "存量首行与载荷语义");
-        header["codec"] = "predictive";
+// 直接列出 v1 的归一化残差。整数流故意用非零占位，检验首行只取 first。
+struct Legacy {
+    Json header;
+    Bytes payload;
+
+    explicit Legacy(size_t rows) : header{{"version", 1}, {"codec", "predictive"}, {"rows", rows},
+        {"metadata", {{"symbol", "TEST"}, {"source", "column_test"}}}, {"columns", Json::array()}} {}
+
+    void add(Json d, Values stream = {}, int mode = 0) {
+        const auto& transform = d.at("transform");
+        const bool ratio = transform == "ratio_1000" && !d.at("centered").get<bool>();
+        detail::U packed;
+        for (size_t i = 0; i < stream.size(); ++i)
+            packed.push_back(ratio || (transform == "changes" && i % 2 == 0) ? stream[i] : detail::zz(stream[i]));
+        if (packed.empty()) d["size"] = 0;
+        else {
+            auto [frame, layout] = detail::pack(packed, mode);
+            d.update(layout);
+            payload.insert(payload.end(), frame.begin(), frame.end());
+        }
+        header["columns"].push_back(std::move(d));
     }
+};
+
+void predictive() {
+    Legacy block(6);
+    const auto levels = [](const char* price) -> Json {
+        return {{"kind", "level_quantity"}, {"price", price}, {"prices", {"p1", "p2"}}, {"quantities", {"q1", "q2"}}};
+    };
+    const Json trade = {{"kind", "trade_value"}, {"price", "last price"}, {"volume", "v"}};
+    auto scaled = trade;
+    scaled["multiplier"] = 7;
+    block.add({{"name", "amount"}, {"type", "decimal"}, {"scale", 1}, {"prediction", scaled},
+               {"transform", "trade_value"}, {"first", 1000}, {"factor", 3}}, {5, 1, -1, 0, 2, -1}, 1);
+    block.add({{"name", "wide"}, {"type", "real"}, {"scale", 4}, {"prediction", trade},
+               {"transform", "trade_value"}, {"first", 1}, {"factor", 1}}, {7, 0, 0, 0, 0, 0});
+    block.add({{"name", "flat"}, {"type", "real"}, {"first", -7}, {"transform", "constant"},
+               {"prediction", {{"kind", "trade_value"}, {"price", "absent"}, {"volume", "absent"}}}});
+    block.add({{"name", "time"}, {"type", "timestamp"}, {"transform", "delta"}, {"first", 10},
+               {"factor", 5}}, {99, 0, 1, 1, 0, 1}, 1);
+    block.add({{"name", "v"}, {"type", "integer"}, {"scale", 1}, {"scale_group", "mixed"}, {"transform", "changes"},
+               {"changes", 2}, {"first", 11}, {"factor", 2}}, {2, 3, 2, -4});
+    block.add({{"name", "q1"}, {"type", "integer"}, {"prediction", levels("p1")},
+               {"transform", "level_quantity"}, {"first", 11}, {"factor", 1}}, {1, 4, 9, 20, 5, -1});
+    block.add({{"name", "q2"}, {"type", "real"}, {"scale", 1}, {"prediction", levels("p2")},
+               {"transform", "level_quantity"}, {"first", 19}, {"factor", 1}}, {2, -2, 17, 21, 3, 8}, 1);
+    block.add({{"name", "p1"}, {"type", "real"}, {"scale", 2}, {"scale_group", "quotes"},
+               {"prediction", {{"kind", "reference"}, {"column", "last price"}}},
+               {"transform", "reference"}, {"first", 1000}, {"factor", 5}}, {99, -4, -225, -230, -37, 202}, 1);
+    block.add({{"name", "p2"}, {"type", "real"}, {"scale", 1}, {"scale_group", "mixed"},
+               {"prediction", {{"kind", "reference"}, {"column", "p1"}}},
+               {"transform", "delta"}, {"first", 990}, {"factor", 10}}, {6, 1, -100, 101, 0, -101});
+    block.add({{"name", "last price"}, {"type", "decimal"}, {"scale", 2}, {"scale_group", "quotes"},
+               {"transform", "direct"}, {"first", 1234}, {"factor", 5}}, {123, 202, 225, 230, 239, 0}, 1);
+
+    const Columns expected{{"time", {10, 10, 15, 20, 20, 25}}, {"v", {11, 11, 17, 17, 9, 9}},
+        {"last price", {1234, 1010, 1125, 1150, 1195, 0}}, {"p1", {1000, 990, 0, 0, 1010, 1010}},
+        {"p2", {990, 1000, 0, 1010, 1010, 0}}, {"q1", {11, 23, 9, 20, 26, 25}}, {"q2", {19, 9, 17, 21, 24, 8}},
+        {"amount", {1000, 1003, 1472, 1472, 809, 806}}, {"wide", {1, 1, 67501, 67501, -28099, -28099}},
+        {"flat", Values(6, -7)}};
+    const auto bytes = detail::assemble(block.header, {block.payload});
+    expect(bytes[12] == 0x28 && info(bytes) == block.header, "存量压缩头应保留原列描述");
+    const auto t = decode(bytes);
+    expect(t.metadata == block.header.at("metadata") && t.columns == expected, "存量预测整数、重复时间或元数据错误");
+    for (const auto& d : block.header.at("columns")) {
+        const std::string name = d.at("name");
+        Json spec{{"type", d.at("type") == "decimal" ? Json("real") : d.at("type")}, {"scale", d.value("scale", 0)}};
+        for (auto key : {"prediction", "scale_group"}) if (d.contains(key)) spec[key] = d.at(key);
+        const auto projection = decode(bytes, {name});
+        expect(t.schema.at(name) == spec && projection.schema == Json{{name, spec}} &&
+               projection.columns == Columns{{name, expected.at(name)}} && projection.metadata == t.metadata,
+               "存量列类型、尺度、预测声明或单列投影错误");
+    }
+    block.header["column_version"] = 1;
+    expect(decode(plain_header(block.header, block.payload)).columns == expected, "显式列描述 v1");
+    block.payload[block.payload.size() - column(block.header, "last price").at("size").get<size_t>()] = 0;
+    const auto broken = plain_header(block.header, block.payload);
+    reject([&] { decode(broken, {"q1"}); });
+    expect(decode(broken, {"p2", "flat"}).columns == Columns{{"p2", expected.at("p2")}, {"flat", expected.at("flat")}},
+           "常量和回退到差分的列不应依赖声明的预测");
+    expect(decode(broken, {}).columns.empty(), "存量空投影");
+
+    Legacy wide(3);
+    constexpr int64_t unit = 1'000'000'000'000'000'000;
+    wide.add({{"name", "v"}, {"type", "real"}, {"scale", 18}, {"transform", "direct"}, {"first", -9 * unit},
+              {"factor", unit}}, {0, 9, -9}, 1);
+    wide.add({{"name", "last price"}, {"type", "real"}, {"scale", 18}, {"transform", "constant"}, {"first", 2 * unit}});
+    wide.add({{"name", "amount"}, {"type", "integer"}, {"prediction", trade}, {"transform", "trade_value"},
+              {"first", 1}, {"factor", 1}}, {0, 1, -2});
+    wide.add({{"name", "x"}, {"type", "integer"}, {"transform", "direct"}, {"first", 1},
+              {"factor", INT64_MIN}}, {2, 1, 0});
+    const auto restored = decode(plain_header(wide.header, wide.payload));
+    expect(restored.columns.at("amount") == Values{1, 38, 0},
+           "存量成交量差超出 int64，价格与量合计 36 位小数");
+    expect(restored.columns.at("x") == Values{1, INT64_MIN, 0}, "存量有符号因数及首行占位");
+}
+
+void legacy_ohlc() {
+    Legacy block(3);
+    block.header.erase("codec");
+    block.add({{"name", "close"}, {"type", "decimal"}, {"scale", 2}, {"transform", "delta"},
+               {"factor", 5}, {"first", 10}}, {1, 2, -3});
+    for (auto [name, stream] : Columns{{"open", {-1, 1, 0}}, {"high", {0, 1, 1}}, {"low", {1, 0, 1}}})
+        block.add({{"name", name}, {"type", "decimal"}, {"scale", 2}, {"transform", name}, {"factor", 5}}, stream);
+    block.add({{"name", "v"}, {"type", "real"}, {"scale", 1}, {"transform", "direct"}, {"factor", 2}}, {4, 0, 2});
+    for (bool centered : {false, true})
+        block.add({{"name", centered ? "buy" : "sell"}, {"type", "decimal"}, {"scale", 4},
+                   {"transform", "ratio_1000"}, {"factor", 1}, {"centered", centered}, {"reference", "v"}},
+                  centered ? Values{-250, -500, 500} : Values{250, 0, 1000});
+    const auto bytes = plain_header(block.header, block.payload);
+    const Columns expected{{"open", {45, 55, 60}}, {"high", {50, 65, 65}}, {"low", {40, 55, 40}},
+        {"close", {50, 60, 45}}, {"v", {8, 0, 4}}, {"buy", {2000, 0, 4000}}, {"sell", {2000, 0, 4000}}};
+    expect(decode(bytes).columns == expected, "存量 OHLC 和千分比");
+    for (const auto& [name, values] : expected)
+        expect(decode(bytes, {name}).columns == Columns{{name, values}}, "存量 OHLC 和千分比投影");
+}
+
+void mixed_files() {
+    Legacy old(3);
+    old.add({{"name", "time"}, {"type", "timestamp"}, {"transform", "delta"}, {"first", 10}, {"factor", 1}}, {1, 0, 2});
+    old.add({{"name", "x"}, {"type", "decimal"}, {"scale", 1}, {"transform", "direct"},
+             {"first", 41}, {"factor", 3}}, {1, 10, -3});
+    auto current = sample({1001, 1111, 1120});
+    current.columns["time"] = {9, 10, 11};
+    current.schema["x"] = {{"type", "real"}, {"scale", 2}};
+    write("column-v1.mkp", plain_header(old.header, old.payload));
+    write("column-v2.mkp", current);
+    merge_files({"column-v1.mkp", "column-v2.mkp"}, "column-merged.mkp");
+    auto result = read("column-merged.mkp");
+    expect(info("column-merged.mkp").at("column_version") == 2 &&
+           result.columns == Columns{{"time", {9, 10, 10, 10, 11, 12}}, {"x", {1001, 410, 300, 1111, 1120, -90}}} &&
+           result.schema.at("x") == current.schema.at("x") && result.metadata == current.metadata,
+           "混合文件合并应保留最高精度、同时间源顺序和元数据，写出列描述 v2");
+    for (auto file : {"column-v1.mkp", "column-v2.mkp", "column-merged.mkp"}) std::filesystem::remove(file);
 }
 
 const auto path = "column-test.mkp";
@@ -282,7 +406,9 @@ int main(int argc, char**) {
     prediction_overflow();
     schema_cases();
     invalid_block();
-    legacy();
+    predictive();
+    legacy_ohlc();
+    mixed_files();
     const auto t = file_sample();
     Encoding encoding{R"(
         x { @k = median(round(x / z)) return adaptive(x, x - z*@k) }

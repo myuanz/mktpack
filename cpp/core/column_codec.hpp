@@ -14,10 +14,11 @@ int64_t unzz(uint64_t value);
 std::string decimal_as_real(const std::string& type);
 std::pair<Bytes,Json> pack(const U& values,int mode=-1,int preferred=0);
 const uint64_t* unpack_stream(ByteSpan bytes,size_t offset,const Json& descriptor,size_t rows);
+Bytes assemble(const Json& header,const std::vector<Bytes>& payload);
 void prepare_columns(Columns& columns,Json& schema,Json& header,std::vector<Bytes>& payload);
 Encoding schema_encoding(const Columns& columns,Json& descriptions,const std::vector<bool>& specified,
                          std::vector<bool>& constants);
+std::string predictive_program(Json& descriptions);
 void encode_columns(Columns columns,Json schema,const Encoding& encoding,Json& header,std::vector<Bytes>& payload);
 Table decode_columns(ByteSpan bytes,Json& header,size_t offset,const std::vector<std::string>* requested);
-Table decode_block(ByteSpan bytes,const Json& header,size_t offset,const std::vector<std::string>* requested);
 }

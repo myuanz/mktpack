@@ -312,8 +312,8 @@ std::vector<uint8_t> encode(const Table& table,const Encoding& encoding) {return
 std::vector<uint8_t> encode(Table&& table,const Encoding& encoding) {return encode_impl(std::move(table),encoding);}
 static Table decode_selected(ByteSpan bytes,const std::vector<std::string>* requested) {
     auto [description,offset]=header(bytes);
-    if (description.value("column_version",1)==2) return decode_columns(bytes,description,offset,requested);
-    if (description.value("codec","")=="predictive") return decode_block(bytes,description,offset,requested);
+    if (description.value("column_version",1)==2 || description.value("codec","")=="predictive")
+        return decode_columns(bytes,description,offset,requested);
     const size_t rows=description.at("rows");
     Table table;
     table.metadata=description.at("metadata");

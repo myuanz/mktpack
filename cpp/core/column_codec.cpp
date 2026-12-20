@@ -11,17 +11,21 @@ using namespace dsl;
 using Values = std::vector<int64_t>;
 using Indices = std::vector<size_t>;
 
-ProgramIR compile_source(const std::string& source, const Json& descriptions, bool positional) {
+std::vector<InputColumn> input_columns(const Json& descriptions, bool predictive_v1) {
     std::vector<InputColumn> inputs;
     for (const auto& d : descriptions) {
-        const auto type = decimal_as_real(d.at("type"));
-        check(type == "integer" || type == "timestamp" || type == "real", "未知数值列类型");
-        const auto kind = type == "timestamp" ? ValueKind::Timestamp :
-                          type == "real" ? ValueKind::Real : ValueKind::Integer;
-        const auto name = positional ? "c" + std::to_string(inputs.size()) : d.at("name").get<std::string>();
-        inputs.push_back({name, {kind, d.at("scale").get<size_t>()}});
+        // v1 盘口按原始整数匹配，价格和数量的各档尺度可以不同。
+        ValueType type{ValueKind::Integer};
+        if (!predictive_v1) {
+            const auto tag = decimal_as_real(d.at("type"));
+            if (tag == "timestamp") type.kind = ValueKind::Timestamp;
+            else if (tag == "real") type.kind = ValueKind::Real;
+            else check(tag == "integer", "未知数值列类型");
+            type.scale = d.at("scale");
+        }
+        inputs.push_back({d.at("name"), type});
     }
-    return compile(parse(source), inputs);
+    return inputs;
 }
 
 struct Plan {
@@ -139,7 +143,8 @@ struct Program {
         auto& descriptions = header.at("columns");
         auto& source = header.at("program");
         if (encoding) source["source"] = encoding->program;
-        explicit_ir = compile_source(source.at("source"), descriptions, false);
+        auto inputs = input_columns(descriptions, header.value("column_version", 1) == 1);
+        explicit_ir = compile(parse(source.at("source").get_ref<const std::string&>()), inputs);
         const auto count = descriptions.size();
         plans.resize(count);
         std::map<std::string, size_t> ids;
@@ -154,7 +159,8 @@ struct Program {
             fallback = schema_encoding(*columns, descriptions, specified, constants);
             source["defaults"] = fallback.program;
         }
-        defaults = compile_source(source.at("defaults"), descriptions, true);
+        for (size_t i = 0; i < count; ++i) inputs[i].name = "c" + std::to_string(i);
+        defaults = compile(parse(source.at("defaults").get_ref<const std::string&>()), inputs);
         const ColumnEncoding empty;
         for (const auto* ir : {&explicit_ir, &defaults}) {
             const auto* config = ir == &defaults ? &fallback : encoding;
@@ -235,10 +241,13 @@ void encode_stream(const Plan& plan, const Values& values, const ColumnReader& r
     }
 }
 
-void decode_stream(const Plan& plan, ByteSpan bytes, Values& values, const Json& d) {
+void decode_stream(const Plan& plan, ByteSpan bytes, Values& values, const Json& d, bool predictive_v1) {
     const size_t rows = values.size();
-    const auto prefix = plan.prefix(rows);
-    if (plan.layout != "ratio_1000") {
+    // v1 预测块的整数流始终包含首行占位，原值来自 first，连 direct 和 reference 也如此。
+    const auto prefix = predictive_v1 ? 0 : plan.prefix(rows);
+    if (predictive_v1) {
+        if (rows) values.front() = d.at("first");
+    } else if (plan.layout != "ratio_1000") {
         const auto& initial = d.at("initial");
         check(initial.is_array() && initial.size() == prefix, "初值个数与路径不符");
         std::copy(initial.begin(), initial.end(), values.begin());
@@ -247,18 +256,21 @@ void decode_stream(const Plan& plan, ByteSpan bytes, Values& values, const Json&
     const size_t changes = sparse ? d.at("changes").get<size_t>() : 0;
     check(!changes || (changes < rows && changes <= SIZE_MAX / 2), "变更计数错误");
     const auto count = sparse ? changes * 2 : plan.layout == "constant" ? 0 : rows - prefix;
-    check((count == 0) == (d.at("size") == 0), "载荷长度与布局不符");
-    const auto* stream = count ? unpack_stream(bytes, plan.offset, d, count) : nullptr;
+    if (!predictive_v1) check((count == 0) == (d.at("size") == 0), "载荷长度与布局不符");
+    const auto* stream = count || d.at("size") != 0 ? unpack_stream(bytes, plan.offset, d, count) : nullptr;
     if (plan.layout == "constant" || sparse) {
         if (!rows) return;
         auto value = values.front();
+        const int64_t factor = predictive_v1 && sparse ? d.at("factor").get<int64_t>() : 1;
         size_t previous = 0;
         for (size_t i = 0; i < count; i += 2) {
             const auto gap = stream[i];
             check(gap && gap < rows - previous, "变更位置错误");
             std::fill_n(values.begin() + previous, gap, value);
             previous += gap;
-            value = std::bit_cast<int64_t>(uint64_t(value) + uint64_t(unzz(stream[i + 1])));
+            const auto delta = unzz(stream[i + 1]);
+            value = predictive_v1 ? checked(__int128(value) + __int128(delta) * factor)
+                                  : std::bit_cast<int64_t>(uint64_t(value) + uint64_t(delta));
         }
         std::fill(values.begin() + previous, values.end(), value);
     } else if (plan.layout == "ratio_1000") {
@@ -268,9 +280,10 @@ void decode_stream(const Plan& plan, ByteSpan bytes, Values& values, const Json&
             values[i] = centered ? unzz(stream[i]) + 500 : int64_t(stream[i]);
         }
     } else {
-        const auto divisor = d.at("factor").get<uint64_t>();
-        check(divisor && divisor <= (uint64_t(1) << 63) && (plan.normalize || divisor == 1), "整数流因数错误");
-        for (size_t i = 0; i < count; ++i)
+        const __int128 divisor = predictive_v1 ? __int128(d.at("factor").get<int64_t>()) : d.at("factor").get<uint64_t>();
+        if (!predictive_v1)
+            check(divisor && divisor <= (uint64_t(1) << 63) && (plan.normalize || divisor == 1), "整数流因数错误");
+        for (size_t i = predictive_v1 ? 1 : 0; i < count; ++i)
             values[prefix + i] = checked(__int128(unzz(stream[i])) * divisor);
     }
 }
@@ -304,6 +317,9 @@ void encode_columns(Columns columns, Json schema, const Encoding& encoding, Json
 }
 
 Table decode_columns(ByteSpan bytes, Json& header, size_t offset, const std::vector<std::string>* requested) {
+    const bool predictive_v1 = header.value("column_version", 1) == 1;
+    if (predictive_v1)
+        header["program"] = {{"source", ""}, {"defaults", predictive_program(header.at("columns"))}};
     Program program(header, nullptr, nullptr, requested);
     const auto& descriptions = header.at("columns");
     for (size_t i = 0; i < descriptions.size(); ++i) {
@@ -324,7 +340,7 @@ Table decode_columns(ByteSpan bytes, Json& header, size_t offset, const std::vec
         auto& spec = table.schema[name];
         spec = {{"type", decimal_as_real(d.at("type"))}, {"scale", d.at("scale")}};
         for (auto key : {"prediction", "scale_group"}) if (d.contains(key)) spec[key] = d.at(key);
-        if (plan.schema_target && spec.contains("prediction") && spec.at("prediction").at("kind") == "trade_value" &&
+        if (!predictive_v1 && plan.schema_target && spec.contains("prediction") && spec.at("prediction").at("kind") == "trade_value" &&
             d.contains("parameters") && d.at("parameters").contains("multiplier"))
             spec["prediction"]["multiplier"] = d.at("parameters").at("multiplier");
         if (plan.layout == "ratio_1000") {
@@ -334,10 +350,10 @@ Table decode_columns(ByteSpan bytes, Json& header, size_t offset, const std::vec
         auto& values = table.columns[name];
         values.resize(rows);
         output[id] = &values;
-        decode_stream(plan, bytes, values, d);
+        decode_stream(plan, bytes, values, d, predictive_v1);
     }
     const ColumnReader read = [&](size_t col, size_t row) { return (*output[col])[row]; };
-    for (size_t row = 0; row < rows; ++row) {
+    for (size_t row = predictive_v1 ? 1 : 0; row < rows; ++row) {
         for (auto id : program.order) {
             const auto& plan = program.plans[id];
             auto& value = (*output[id])[row];

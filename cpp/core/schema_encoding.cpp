@@ -59,6 +59,58 @@ bool has_ohlc(const Columns& columns) {
     return columns.contains("open") && columns.contains("close") &&
            columns.contains("high") && columns.contains("low");
 }
+
+// 存量预测与新块的默认策略共用正向公式。按列序号绑定，外部列名无需是 DSL 标识符。
+struct Predictions {
+    const Json& columns;
+    std::map<std::string, size_t> ids;
+
+    explicit Predictions(const Json& descriptions) : columns(descriptions) {
+        for (size_t i = 0; i < descriptions.size(); ++i) ids.emplace(descriptions[i].at("name"), i);
+    }
+
+    std::string ref(const std::string& name) const { return "c" + std::to_string(ids.at(name)); }
+
+    int scale(const std::string& name) const { return columns[ids.at(name)].value("scale", 0); }
+
+    int trade_scale_diff(const Json& d) const {
+        const auto& p = d.at("prediction");
+        return scale(p.at("price")) + scale(p.at("volume")) - d.at("scale").get<int>();
+    }
+
+    std::string vector(const Json& names) const {
+        std::string code = "[";
+        for (const auto& name : names) {
+            if (code.size() > 1) code += ",";
+            code += ref(name);
+        }
+        return code + "]";
+    }
+
+    std::string residual(const std::string& x, const Json& d, const std::string& kind, bool predictive_v1) const {
+        if (kind == "direct") return x;
+        if (kind == "delta") return x + "-" + x + "'";
+        const auto& p = d.at("prediction");
+        if (kind == "reference") return x + "-" + ref(p.at("column"));
+        if (kind == "level_quantity") {
+            check(p.at("prices").size() == p.at("quantities").size(), "预测档位数量不一致");
+            return x + "-get(" + vector(p.at("quantities")) + "',find_nonzero(" +
+                   vector(p.at("prices")) + "'," + ref(p.at("price")) + "),0)";
+        }
+        if (kind == "trade_value") {
+            const auto volume = ref(p.at("volume"));
+            auto amount = ref(p.at("price")) + "*(" + volume + "-" + volume + "')*@multiplier";
+            if (predictive_v1) {
+                // v1 只有成交额需要换算尺度。按最多 18 位拆分除数，连续向零取商与一次取商相同。
+                const int diff = trade_scale_diff(d);
+                if (diff < 0) amount += "*1" + std::string(-diff, '0');
+                for (int n = diff; n > 0; n -= 18) amount += "/1" + std::string(std::min(18, n), '0');
+            } else amount = "trunc(" + amount + "," + std::to_string(d.at("scale").get<int>()) + ")";
+            return x + "-" + x + "'-" + amount;
+        }
+        throw std::runtime_error("未知列预测：" + kind);
+    }
+};
 }
 
 void prepare_columns(Columns& columns, Json& schema, Json& header, std::vector<Bytes>& payload) {
@@ -106,21 +158,37 @@ void prepare_columns(Columns& columns, Json& schema, Json& header, std::vector<B
     }
 }
 
-// 默认程序在独立作用域下按列序号引用输入，外部列名无需符合 DSL 标识符规则。
+std::string predictive_program(Json& descriptions) {
+    for (auto& d : descriptions) {
+        if (!d.contains("scale")) d["scale"] = 0;
+        check(d.at("scale").get<unsigned>() <= 18, "小数位数必须在0至18之间");
+    }
+    const Predictions predictions(descriptions);
+    std::string program;
+    for (auto& d : descriptions) {
+        const auto x = predictions.ref(d.at("name"));
+        const std::string kind = d.at("transform");
+        if (kind == "constant" || kind == "changes") {
+            d["layout"] = kind;
+            program += x + "{return " + kind + "(" + x + ")}\n";
+            continue;
+        }
+        if (kind == "reference") {
+            check(predictions.scale(d.at("prediction").at("column")) == d.at("scale"), "参照列小数尺度不一致");
+        }
+        if (kind == "trade_value")
+            d["parameters"]["multiplier"] = d.at("prediction").value("multiplier", int64_t(1));
+        d["layout"] = "integer";
+        program += x + "{return gcd(" + predictions.residual(x, d, kind, true) + ")}\n";
+    }
+    return program;
+}
+
 Encoding schema_encoding(const Columns& columns, Json& descriptions, const std::vector<bool>& specified,
                          std::vector<bool>& constants) {
     Encoding result;
-    std::map<std::string, size_t> ids;
-    for (size_t i = 0; i < descriptions.size(); ++i) ids.emplace(descriptions[i].at("name"), i);
-    auto ref = [&](const std::string& name) { return "c" + std::to_string(ids.at(name)); };
-    auto vector = [&](const Json& names) {
-        std::string code = "[";
-        for (const auto& name : names) {
-            if (code.size() > 1) code += ",";
-            code += ref(name);
-        }
-        return code + "]";
-    };
+    const Predictions predictions(descriptions);
+    const auto& ids = predictions.ids;
     const bool ohlc = has_ohlc(columns);
     if (ohlc && !(specified[ids.at("high")] && specified[ids.at("low")])) {
         const auto& open = columns.at("open");
@@ -148,34 +216,21 @@ Encoding schema_encoding(const Columns& columns, Json& descriptions, const std::
         if (specified[i]) continue;
         if (d.contains("scale_group") && !constants[i]) d["factor"] = factors.at(d.at("scale_group"));
         auto& options = result.columns[name];
-        const auto x = ref(name);
+        const auto x = predictions.ref(name);
         std::string residual = x + "-" + x + "'";
         if (d.contains("prediction")) {
             auto& p = d.at("prediction");
-            const auto& kind = p.at("kind");
-            if (kind == "reference") {
-                residual = x + "-" + ref(p.at("column"));
-            } else if (kind == "level_quantity") {
-                check(p.at("prices").size() == p.at("quantities").size(), "预测档位数量不一致");
-                residual = x + "-get(" + vector(p.at("quantities")) + "',find_nonzero(" +
-                           vector(p.at("prices")) + "'," + ref(p.at("price")) + "),0)";
-            } else if (kind == "trade_value") {
+            const std::string kind = p.at("kind");
+            residual = predictions.residual(x, d, kind, false);
+            if (kind == "trade_value" && !constants[i]) {
                 const std::string price = p.at("price"), volume = p.at("volume");
-                const int scale = d.at("scale");
-                const int diff = descriptions[ids.at(price)].at("scale").get<int>() +
-                                 descriptions[ids.at(volume)].at("scale").get<int>() - scale;
-                if (!constants[i]) {
-                    options.parameters["multiplier"] = p.contains("multiplier") ? p.at("multiplier").get<int64_t>() :
-                        estimate_multiplier(values, columns.at(price), columns.at(volume), diff);
-                    p.erase("multiplier");
-                }
-                residual += "-trunc(" + ref(price) + "*(" + ref(volume) + "-" + ref(volume) +
-                            "')*@multiplier," + std::to_string(scale) + ")";
-            } else if (kind == "direct") residual = x;
-            else check(kind == "delta", "未知列预测");
-        } else if (ohlc && name == "open") residual = x + "-" + ref("close") + "'";
-        else if (ohlc && name == "high") residual = x + "-max(" + ref("open") + "," + ref("close") + ")";
-        else if (ohlc && name == "low") residual = "min(" + ref("open") + "," + ref("close") + ")-" + x;
+                options.parameters["multiplier"] = p.contains("multiplier") ? p.at("multiplier").get<int64_t>() :
+                    estimate_multiplier(values, columns.at(price), columns.at(volume), predictions.trade_scale_diff(d));
+                p.erase("multiplier");
+            }
+        } else if (ohlc && name == "open") residual = x + "-" + predictions.ref("close") + "'";
+        else if (ohlc && name == "high") residual = x + "-max(" + predictions.ref("open") + "," + predictions.ref("close") + ")";
+        else if (ohlc && name == "low") residual = "min(" + predictions.ref("open") + "," + predictions.ref("close") + ")-" + x;
 
         auto expression = "adaptive(" + x + "," + residual + ")";
         if (residual == x + "-" + x + "'") {
