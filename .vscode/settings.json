@@ -1,0 +1,18 @@
+{
+    "C_Cpp.default.browse.path": [
+        "${workspaceFolder}/cpp",
+        "${workspaceFolder}/include",
+        "${workspaceFolder}/tests"
+    ],
+    "C_Cpp.files.exclude": {
+        "**/build/**": true,
+        "**/validation/**": true,
+        "**/data/**": true,
+        "**/.venv/**": true
+    },
+    "files.watcherExclude": {
+        "**/build/**": true,
+        "**/validation/**": true,
+        "**/data/**": true
+    }
+}
