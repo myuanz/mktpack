@@ -1,6 +1,9 @@
 #include "column_codec.hpp"
+#include "../cpp/storage/store.hpp"
 #include <algorithm>
 #include <bit>
+#include <chrono>
+#include <cstring>
 #include <stdexcept>
 
 namespace {
@@ -294,6 +297,31 @@ void long_blocks() {
     verify(1);
     t.columns["w"][512] = INT64_MAX;
     verify(2);
+
+    // x 用四段抽样选出预测，再与无初值的 y 共用全块结果。w 选择另一分支和乘数。
+    t.schema["y"] = {{"type", "integer"}};
+    auto& y = t.columns["y"];
+    for (size_t i = 0; i < rows; ++i) {
+        y.push_back(2 * p[i] + 1);
+        if (i >= 2) x[i] = x[i - 2] + y[i];
+        t.columns["w"][i] = 7 * q[i] + 1;
+    }
+    e = {R"(
+        predicted = @k * smallest[p,q] + 1
+        x { return smallest[x-x''-predicted, x] }
+        y { return y-predicted }
+        w { return w-predicted }
+    )"};
+    e.columns["x"].parameters["k"] = 2;
+    e.columns["y"] = {{0}, {}, {{"k", 2}}};
+    e.columns["w"] = {{1}, {}, {{"k", 7}}};
+    const auto shared = encode(t, e);
+    expect(column(info(shared)).at("candidates") == Json::array({0, 0}) && decode(shared).columns == t.columns,
+           "抽样胜出后扩展到全块");
+    for (auto name : {"x", "y", "w"}) {
+        const size_t prefix = std::string_view(name) == "x" ? 2 : 0;
+        expect(residuals(shared, name) == Values(rows - prefix), "全块预测须正确处理不同初值长度及参数");
+    }
 }
 
 void sparse_layouts() {
@@ -551,6 +579,83 @@ Bytes plain_header(const Json& header, std::span<const uint8_t> payload) {
     return bytes;
 }
 
+void projection() {
+    auto t = sample({12, 15, 20, 26, 13, 17, 19, 11});
+    t.columns["a"] = {3, 7, 9, 17, 5, -2, 6, 7};
+    t.columns["p1"] = {10, 11, 10, 11, 11, 12, 11, 0};
+    t.columns["p2"] = {11, 10, 11, 0, 12, 11, 12, 0};
+    t.columns["q1"] = {8, 19, 7, 20, 21, 33, 22, 0};
+    t.columns["q2"] = {19, 7, 20, 0, 32, 22, 33, 0};
+    t.columns["z"] = {1, 2, 1, 2, 1, 2, 1, 2};
+    for (auto name : {"a", "p1", "p2", "q1", "q2", "z"}) t.schema[name] = {{"type", "integer"}};
+    Encoding options{R"(
+        prices = [p1, p2]
+        sizes = [q1, q2]
+        mid = trunc((p1+p2)/2, 0)
+        a { return smallest[a - z, a - x - mid] }
+        x { return x - q1 - mid }
+        q1 {
+            @k = median(round(z/1))
+            return q1 - get(sizes', find_nonzero(prices', p1), 0) - @k
+        }
+        q2 { return sparse(zigzag(q2 - get(sizes', find_nonzero(prices', p2), 0))) }
+        p1 { return p1 - p2 }
+        z { return smallest[z, z-a] }
+    )"};
+    options.columns["a"].candidates = {1};
+    options.columns["z"].candidates = {0};
+    auto bytes = encode(t, options);
+    const auto all = decode(bytes);
+    expect(all.columns == t.columns && all.metadata == t.metadata, "盘口跨档递推与同行逆序依赖");
+    for (const auto& [name, values] : t.columns) {
+        const auto projected = decode(bytes, {name});
+        expect(projected.columns == Columns{{name, values}} && projected.schema == Json{{name, all.schema.at(name)}},
+               "单列投影只返回目标列");
+    }
+    options.columns["a"].candidates = {0};
+    options.columns["z"].candidates = {1};
+    reject([&] { encode(t, options); });
+
+    // z 只用于未选分支和写入估计。损坏它的候选编号或载荷都不妨碍恢复 a。
+    auto header = info(bytes);
+    size_t offset = 12;
+    for (int i = 0; i < 4; ++i) offset += size_t(bytes[8 + i]) << (i * 8);
+    header["columns"].back()["candidates"] = {9};
+    const auto invalid = plain_header(header, std::span(bytes).subspan(offset));
+    reject([&] { decode(invalid); });
+    expect(decode(invalid, {"a"}).columns == Columns{{"a", t.columns.at("a")}}, "无关列无需构造数值计划");
+    bytes[bytes.size() - column(header, "z").at("size").get<size_t>()] ^= 0xff;
+    reject([&] { decode(bytes); });
+
+    const auto root = std::filesystem::temp_directory_path() /
+        ("mktpack-projection-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directory(root);
+    {
+        storage::Database db(root, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE);
+        storage::create_index(db);
+        auto group = storage::group_id(db, "tick");
+        storage::merge_group_schema(db, "tick", all.schema);
+        storage::PayloadStore(db).write_blob(group, "tick", storage::symbol_id(db, "TEST"), "TEST",
+                                             20260101, 0, 3, 8, bytes);
+    }
+    for (std::vector<std::string> names : {std::vector<std::string>{"a"}, {"a", "q2", "x"}, {"x", "q2", "a"}}) {
+        const auto slice = query(root, "tick", {}, 1, 3, names);
+        expect(slice.names == names && slice.rows == 4, "投影列顺序与左闭右开切片");
+        for (size_t i = 0; i < names.size(); ++i)
+            expect(!std::memcmp(slice.columns[i].buffers[1].data(), t.columns.at(names[i]).data() + 2,
+                                4 * sizeof(int64_t)), "切片首行继承历史，重复时间保持源顺序");
+    }
+    std::filesystem::remove_all(root);
+
+    auto short_block = sample({11, 12});
+    short_block.columns["z"] = {1, 2};
+    short_block.schema["z"] = {{"type", "integer"}};
+    bytes = encode(short_block, {"x {return x - z - z''} z {return z}"});
+    bytes[bytes.size() - column(info(bytes), "z").at("size").get<size_t>()] ^= 0xff;
+    reject([&] { decode(bytes); });
+    expect(decode(bytes, {"x"}).columns == Columns{{"x", {11, 12}}}, "纯初值列不需要同行和历史依赖");
+}
+
 void invalid_block() {
     Encoding encoding{"x { return adaptive(x, x-x') }"};
     encoding.columns["x"].candidates = {0};
@@ -672,6 +777,15 @@ void predictive() {
            "常量和回退到差分的列不应依赖声明的预测");
     expect(decode(broken, {}).columns.empty(), "存量空投影");
 
+    Legacy single(1);
+    single.add({{"name", "x"}, {"type", "integer"}, {"transform", "reference"}, {"first", 77},
+                {"prediction", {{"column", "z"}}}, {"factor", 1}}, {0});
+    single.add({{"name", "z"}, {"type", "integer"}, {"transform", "direct"}, {"first", 88}, {"factor", 1}}, {0});
+    single.payload[column(single.header).at("size").get<size_t>()] ^= 0xff;
+    const auto one = plain_header(single.header, single.payload);
+    reject([&] { decode(one); });
+    expect(decode(one, {"x"}).columns == Columns{{"x", {77}}}, "存量单行参照列只需 first");
+
     Legacy wide(3);
     constexpr int64_t unit = 1'000'000'000'000'000'000;
     wide.add({{"name", "v"}, {"type", "real"}, {"scale", 18}, {"transform", "direct"}, {"first", -9 * unit},
@@ -754,6 +868,7 @@ int main(int argc, char**) {
     mixed_scales();
     prediction_overflow();
     schema_cases();
+    projection();
     invalid_block();
     predictive();
     legacy_ohlc();

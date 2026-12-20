@@ -581,11 +581,20 @@ public:
     ProgramIR run(const Scope& syntax) {
         Binder bound(syntax, schema, program.columns);
         for (auto id : bound.global_definitions) compile_definition(bound, id, globals);
+        // 公共定义在目标体之前生成。列、字面量和参数本身无需缓存。
+        std::vector<bool> referenced(program.nodes.size());
         for (const auto& [target, typed_body] : bound.targets) {
             auto col = schema.at(target->name.text);
             auto result = body(bound, typed_body, {});
             std::set<std::pair<NodeId, bool>> seen;
             check_expression(result, col, seen);
+            if (!referenced.empty()) for (auto [id, candidate] : seen) {
+                if (candidate || id >= referenced.size()) continue;
+                auto& node = program.nodes[id];
+                if (node.op == Op::Column || node.op == Op::Literal || node.op == Op::Parameter) continue;
+                node.shared = referenced[id];
+                referenced[id] = true;
+            }
             program.targets.push_back({col, target->name.at, result});
         }
         return std::move(program);
@@ -667,8 +676,12 @@ TargetPath detail::target_path(const ProgramIR& program, const TargetIR& target,
     return *PathWalker(program, target, choices, false).run();
 }
 
+ProgramIR detail::compile_ir(const Scope& syntax, std::span<const InputColumn> columns) {
+    return Compiler(columns).run(syntax);
+}
+
 ProgramIR compile(const Scope& syntax, std::span<const InputColumn> columns) {
-    auto program = Compiler(columns).run(syntax);
+    auto program = detail::compile_ir(syntax, columns);
     std::vector<TargetPath> fixed;
     const detail::PathChoices choices(program, {}, {});
     for (const auto& target : program.targets)

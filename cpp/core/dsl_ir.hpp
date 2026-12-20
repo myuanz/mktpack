@@ -50,6 +50,7 @@ struct Node {
     std::int64_t literal = 0;
     ColumnId column = 0;
     std::string parameter{};
+    bool shared = false; // 多个目标引用的公共表达式
 };
 
 struct TargetIR {
@@ -90,6 +91,8 @@ struct TargetPath {
 };
 
 namespace detail {
+ProgramIR compile_ir(const Scope& syntax, std::span<const InputColumn> columns);
+
 class PathChoices {
     const ProgramIR* program;
     std::map<NodeId, std::size_t> choices;

@@ -193,6 +193,59 @@ void vectors_and_parameters() {
     }
 }
 
+void shared_predictions() {
+    auto ir = program(R"(
+        mid = smallest[p,p'] * @k + 1
+        x { return x - mid }
+        y { return mid - y }
+        lag { return lag - mid' }
+        scaled { return scaled - mid }
+        {
+            mid = p * @k + 4
+            a { return a - mid }
+            b { return b - mid }
+        }
+    )", {{"x", integer}, {"y", integer}, {"lag", integer}, {"scaled", real2},
+         {"a", integer}, {"b", integer}, {"p", integer}});
+    const auto choice = std::find_if(ir.nodes.begin(), ir.nodes.end(),
+                                     [](const Node& n) { return n.op == Op::Smallest; }) - ir.nodes.begin();
+    const std::array current{Choice{NodeId(choice), 0}}, previous{Choice{NodeId(choice), 1}};
+    int reads = 0;
+    const ColumnReader read = [&](ColumnId col, std::size_t row) {
+        expect(col == 6, "共享预测只读 p");
+        ++reads;
+        return std::int64_t(row + 2);
+    };
+    for (auto rows : {0, 6}) {
+        SharedPredictions cache;
+        NumericPlan x(ir, 0, current), y(ir, 1, current), lag(ir, 2, current), scaled(ir, 3, current);
+        NumericPlan other_branch(ir, 1, previous), other_value(ir, 1, current), a(ir, 4), b(ir, 5);
+        const auto slot = x.path().parameters.front();
+        const BlockParameters k{{slot, 2}}, three{{slot, 3}};
+        for (auto plan : {&x, &y, &lag, &scaled, &other_branch, &a, &b}) plan->share_predictions(cache, k, rows);
+        other_value.share_predictions(cache, three, rows);
+        reads = 0;
+        if (!rows) {
+            expect(x.decode(11, 2, read, k) == 20 && y.decode(-11, 2, read, k) == 20 && reads == 1,
+                   "同行逆运算共用一次预测");
+            expect(y.decode(-9, 3, read, k) == 20 && x.decode(9, 3, read, k) == 20 && reads == 2,
+                   "换行后重新计算，目标顺序任意");
+        } else {
+            for (auto row : {2, 5}) x.encode(20, row, read, k);
+            for (int row = 0; row < rows; ++row)
+                expect(y.encode(20, row, read, k) == row * 2 - 15, "写入复用按原行号定位");
+            expect(reads == rows, "抽样和全块只读各行一次");
+        }
+        expect(x.encode(20, 2, read, k) == 11 && y.encode(20, 2, read, k) == -11, "正反方向的预测符号");
+        const auto before = reads;
+        expect(lag.encode(20, 2, read, k) == 13 && scaled.encode(20, 2, read, k) == -880, "历史和目标尺度隔离");
+        expect(other_branch.encode(20, 2, read, k) == -13 && other_value.encode(20, 2, read, three) == -7,
+               "预测内部候选和实际参数隔离");
+        expect(a.encode(20, 2, read, k) == 8 && b.encode(20, 2, read, k) == 8 && reads == before + 5,
+               "同名预测只在各自作用域内复用");
+    }
+}
+
 void selections_and_diagnostics() {
     auto ir = program(R"(
         x { return adaptive(x, x - (p*p*p)/3) }
@@ -272,5 +325,6 @@ int main() {
     fixed_point();
     mathematical_consumers();
     vectors_and_parameters();
+    shared_predictions();
     selections_and_diagnostics();
 }

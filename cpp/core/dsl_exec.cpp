@@ -1,6 +1,7 @@
 #include "dsl_exec.hpp"
 #include <algorithm>
 #include <bit>
+#include <set>
 #include <type_traits>
 
 namespace mktpack::dsl {
@@ -122,6 +123,16 @@ public:
     }
 };
 
+std::int64_t parameter_value(const ProgramIR& program, Operand ref, const BlockParameters& parameters) {
+    if (auto it = parameters.find(ref.node); it != parameters.end()) return it->second;
+    const auto& n = program.nodes[ref.node];
+    if (!n.args.empty()) {
+        const auto& definition = program.nodes[n.args.front().node];
+        if (definition.op == Op::Literal) return definition.literal;
+    }
+    throw CompileError(ref.at, "缺少块参数 @" + n.parameter);
+}
+
 class Evaluator {
     const ProgramIR& program;
     const detail::PathChoices& choices;
@@ -131,13 +142,6 @@ class Evaluator {
 
     const Node& node(Operand ref) const { return program.nodes[ref.node]; }
     std::size_t scale(Operand ref) const { return node(ref).type.scale; }
-
-    std::int64_t parameter(Operand ref) const {
-        if (auto it = parameters.find(ref.node); it != parameters.end()) return it->second;
-        const auto& n = node(ref);
-        if (!n.args.empty() && node(n.args.front()).op == Op::Literal) return node(n.args.front()).literal;
-        throw CompileError(ref.at, "缺少块参数 @" + n.parameter);
-    }
 
     Wide quotient(Operand ref, std::size_t result_scale, std::size_t history) const {
         const auto& n = node(ref);
@@ -159,7 +163,7 @@ class Evaluator {
             case Op::Column:
                 return static_cast<Number>(read(n.column, row - history));
             case Op::Parameter:
-                return static_cast<Number>(parameter(ref));
+                return static_cast<Number>(parameter_value(program, ref, parameters));
             case Op::History:
                 return eval<Number>(n.args.front(), history + 1, element);
             case Op::Vector:
@@ -350,14 +354,71 @@ BlockParameters NumericPlan::bind(std::size_t rows, const ColumnReader& read,
     return values;
 }
 
+void NumericPlan::share_predictions(SharedPredictions& cache, const BlockParameters& parameters,
+                                    std::size_t write_rows) {
+    const auto& nodes = program_->nodes;
+    const auto scale = program_->columns[path_.column].type.scale;
+    for (auto& step : steps_) {
+        auto root = step.prediction;
+        std::size_t history = 0;
+        while (nodes[root.node].op == Op::History || nodes[root.node].op == Op::Smallest) {
+            if (nodes[root.node].op == Op::History) {
+                ++history;
+                root = nodes[root.node].args.front();
+            } else root = choices_.require(root);
+        }
+        if (!nodes[root.node].shared) continue;
+
+        // 只比较预测内部选中的分支与参数。估计式、目标的其余步骤和物理排列均无关。
+        std::vector<std::int64_t> bindings;
+        std::set<NodeId> visited;
+        auto collect = [&](auto&& self, Operand ref) -> void {
+            if (!visited.insert(ref.node).second) return;
+            const auto& n = nodes[ref.node];
+            if (n.op == Op::Parameter) {
+                bindings.push_back(parameter_value(*program_, ref, parameters));
+            } else if (n.op == Op::Smallest) {
+                const auto chosen = choices_.require(ref);
+                bindings.push_back(chosen.node);
+                self(self, chosen);
+            } else for (auto arg : n.args) self(self, arg);
+        };
+        collect(collect, root);
+        auto& entry = cache.entries[{program_, root.node, history, scale, std::move(bindings)}];
+        step.shared = entry.lock();
+        if (!step.shared) {
+            step.shared = std::make_shared<SharedPredictions::Prediction>();
+            step.shared->values.resize(write_rows);
+            step.shared->valid.resize(write_rows);
+            entry = step.shared;
+        }
+    }
+}
+
 std::int64_t NumericPlan::run(std::int64_t input, std::size_t row, const ColumnReader& read,
                               const BlockParameters& parameters, bool inverse) const {
     if (row < path_.lookback) throw std::invalid_argument("当前行需要块首初值");
     const auto scale = program_->columns[path_.column].type.scale;
     const Evaluator eval(*program_, choices_, row, read, parameters);
     auto value = static_cast<Bits>(input);
+    auto predict = [&](const Step& step) {
+        if (!step.shared) return eval.aligned<Bits>(step.prediction, scale);
+        auto& cached = *step.shared;
+        if (row >= cached.values.size()) {
+            if (cached.row != row) {
+                cached.value = eval.aligned<Bits>(step.prediction, scale);
+                cached.row = row;
+            }
+            return cached.value;
+        }
+        if (!cached.valid[row]) {
+            cached.values[row] = eval.aligned<Bits>(step.prediction, scale);
+            cached.valid[row] = true;
+        }
+        return cached.values[row];
+    };
     auto apply = [&](const Step& step) {
-        const auto p = eval.aligned<Bits>(step.prediction, scale);
+        const auto p = predict(step);
         switch (step.op) {
             case Adjustment::Add: value = inverse ? value - p : value + p; break;
             case Adjustment::Subtract: value = inverse ? value + p : value - p; break;

@@ -46,14 +46,14 @@ struct Route {
 };
 
 struct Plan {
-    bool ratio = false;
+    bool selected = false;
     bool sparse = false;
     int mode = -1;
     bool normalize = false;
     bool schema_target = false;
+    std::optional<ColumnDependency> ratio;
     std::optional<NumericPlan> numeric;
     BlockParameters parameters;
-    std::vector<ColumnDependency> dependencies;
     size_t offset = 0;
 
     size_t prefix(size_t rows) const {
@@ -105,7 +105,6 @@ const Node* plan_target(Plan& plan, const ProgramIR& ir, const TargetIR& target,
         route = std::move(used);
     } else check(used.candidates == route.candidates && used.layouts == route.layouts, "程序与布局选择不符");
     plan.numeric.emplace(ir, target.column, choices);
-    plan.dependencies = plan.numeric->path().dependencies;
     return nullptr;
 }
 
@@ -140,6 +139,7 @@ struct Search {
     const ColumnEncoding& options;
     const Values& values;
     const ColumnReader& read;
+    SharedPredictions& predictions;
     const Json& description;
     bool constant;
     bool schema_target;
@@ -272,7 +272,10 @@ struct Search {
         if (!branch) {
             if (probe) {
                 if (!plan.sparse || !plan.numeric->is_delta()) return {};
-            } else plan.parameters = plan.numeric->bind(values.size(), read, options.parameters);
+            } else {
+                plan.parameters = plan.numeric->bind(values.size(), read, options.parameters);
+                plan.numeric->share_predictions(predictions, plan.parameters, values.size());
+            }
             return compress(std::move(plan), std::move(route), layouts, budget, pass, sample);
         }
         auto& indices = route.branches(*branch);
@@ -350,82 +353,99 @@ struct Program {
         auto& descriptions = header.at("columns");
         auto& source = header.at("program");
         if (encoding) source["source"] = encoding->program;
-        auto inputs = input_columns(descriptions, header.value("column_version", 1) == 1);
-        explicit_ir = compile(parse(source.at("source").get_ref<const std::string&>()), inputs);
+        const bool predictive_v1 = header.value("column_version", 1) == 1;
+        const size_t rows = header.at("rows");
+        auto inputs = input_columns(descriptions, predictive_v1);
+        // 两段程序的同行依赖在选定路径后统一检查。
+        explicit_ir = dsl::detail::compile_ir(parse(source.at("source").get_ref<const std::string&>()), inputs);
         const auto count = descriptions.size();
         plans.resize(count);
         std::map<std::string, size_t> ids;
         for (size_t i = 0; i < count; ++i)
             ids.emplace(explicit_ir.columns[i].name, i);
-        std::vector<bool> specified(count), constants(count);
-        for (const auto& target : explicit_ir.targets) specified[target.column] = true;
+        std::vector<const TargetIR*> targets(count);
+        for (const auto& target : explicit_ir.targets) targets[target.column] = &target;
+        std::vector<bool> constants(count);
         Encoding fallback;
         std::vector<const Values*> input;
         if (encoding) {
             for (const auto& [name, option] : encoding->columns)
-                check(ids.contains(name) && specified[ids.at(name)], "固定选择需要指定编码目标");
+                check(ids.contains(name) && targets[ids.at(name)], "固定选择需要指定编码目标");
+            const std::vector<bool> specified(targets.begin(), targets.end());
             fallback = schema_encoding(*columns, descriptions, specified, constants);
             source["defaults"] = fallback.program;
             for (const auto& [name, values] : *columns) input.push_back(&values);
         }
         const ColumnReader read = [&](size_t col, size_t row) { return (*input[col])[row]; };
         for (size_t i = 0; i < count; ++i) inputs[i].name = "c" + std::to_string(i);
-        defaults = compile(parse(source.at("defaults").get_ref<const std::string&>()), inputs);
+        defaults = dsl::detail::compile_ir(parse(source.at("defaults").get_ref<const std::string&>()), inputs);
+        for (const auto& target : defaults.targets) {
+            check(!targets[target.column], "重复的列编码目标");
+            targets[target.column] = &target;
+            plans[target.column].schema_target = true;
+        }
+
+        // 先沿实际选择展开依赖。登记计划后再访问历史列，允许多列互相递推。
+        SharedPredictions predictions;
         const ColumnEncoding empty;
-        for (const auto* ir : {&explicit_ir, &defaults}) {
-            const auto* config = ir == &defaults ? &fallback : encoding;
-            for (const auto& target : ir->targets) {
-                const auto id = target.column;
-                const auto& name = explicit_ir.columns[id].name;
-                auto& d = descriptions[id];
-                auto& plan = plans[id];
-                check((ir == &explicit_ir) == specified[id] && d.value("layout", "") != "ratio_1000",
-                      "重复的列编码目标");
+        std::vector<std::span<const ColumnDependency>> dependencies(count);
+        auto require = [&](auto&& self, size_t id) -> void {
+            auto& plan = plans[id];
+            if (plan.ratio || plan.numeric) return;
+            auto& d = descriptions[id];
+            const auto* target = targets[id];
+            if (d.value("layout", "") == "ratio_1000") {
+                check(!target, "重复的列编码目标");
+                plan.ratio = ColumnDependency{ids.at(d.at("reference")), 0, {}};
+            } else {
+                check(target, "列缺少编码目标");
+                const auto& ir = plan.schema_target ? defaults : explicit_ir;
                 if (encoding) {
-                    const auto& options = config->columns.contains(name) ? config->columns.at(name) : empty;
-                    Search search{*ir, target, options, *input[id], read, d, constants[id], ir == &defaults};
+                    const auto& name = explicit_ir.columns[id].name;
+                    const auto& config = plan.schema_target ? fallback : *encoding;
+                    const auto& options = config.columns.contains(name) ? config.columns.at(name) : empty;
+                    Search search{ir, *target, options, *input[id], read, predictions, d, constants[id], plan.schema_target};
                     auto chosen = search.run(encoding->budget);
                     plan = std::move(chosen.plan);
                     d = std::move(chosen.description);
                     (*payload)[id] = std::move(chosen.payload);
                 } else {
                     Route route{d.value("candidates", Indices{}), d.value("layouts", Indices{})};
-                    check(!plan_target(plan, *ir, target, route) && d.at("layout") == "integer" &&
+                    check(!plan_target(plan, ir, *target, route) && d.at("layout") == "integer" &&
                           plan.sparse == d.contains("nonzero"), "程序与布局选择不符");
                     if (plan.mode != -1 && d.at("size") != 0) check(d.at("mode") == plan.mode, "程序与物理排列不符");
-                    parameter_fields(plan, *ir, d, false);
+                    parameter_fields(plan, ir, d, false);
+                    plan.numeric->share_predictions(predictions, plan.parameters);
                 }
-                plan.schema_target = ir == &defaults;
             }
-        }
-        for (size_t i = 0; i < count; ++i) {
-            auto& plan = plans[i];
-            const auto& d = descriptions[i];
-            if (d.at("layout") == "ratio_1000") {
-                plan.ratio = true;
-                plan.dependencies.push_back({ids.at(d.at("reference")), 0, {}});
-            } else check(plan.numeric.has_value(), "列缺少编码目标");
+            // 纯初值列无需恢复预测。v1 稠密列首行也直接取 first。
+            if (requested && (plan.prefix(rows) == rows || (predictive_v1 && rows == 1))) return;
+            if (plan.ratio) dependencies[id] = {&*plan.ratio, 1};
+            else dependencies[id] = plan.numeric->path().dependencies;
+            for (const auto& dep : dependencies[id]) self(self, dep.column);
+        };
+        if (requested) {
+            for (const auto& name : *requested) {
+                auto id = ids.at(name);
+                require(require, id);
+                plans[id].selected = true;
+            }
+        } else for (size_t i = 0; i < count; ++i) {
+            require(require, i);
+            plans[i].selected = true;
         }
 
-        // 跨行引用只影响列集合，同行引用决定每一行的恢复顺序。
-        std::vector<bool> needed(count);
-        auto require = [&](auto&& self, size_t id) -> void {
-            if (needed[id]) return;
-            needed[id] = true;
-            for (const auto& dep : plans[id].dependencies) self(self, dep.column);
-        };
-        if (requested) for (const auto& name : *requested) require(require, ids.at(name));
-        else std::fill(needed.begin(), needed.end(), true);
+        // 仅同行依赖决定行内恢复顺序。
         std::vector<int> state(count);
         auto visit = [&](auto&& self, size_t id) -> void {
             if (state[id] == 2) return;
             check(state[id] != 1, "同行依赖成环");
             state[id] = 1;
-            for (const auto& dep : plans[id].dependencies) if (!dep.lookback) self(self, dep.column);
+            for (const auto& dep : dependencies[id]) if (!dep.lookback) self(self, dep.column);
             state[id] = 2;
             order.push_back(id);
         };
-        for (size_t i = 0; i < count; ++i) if (needed[i]) visit(visit, i);
+        for (size_t i = 0; i < count; ++i) if (plans[i].numeric || plans[i].ratio) visit(visit, i);
     }
 };
 
@@ -507,11 +527,18 @@ Table decode_columns(ByteSpan bytes, Json& header, size_t offset, const std::vec
     table.metadata = header.at("metadata");
     const size_t rows = header.at("rows");
     std::vector<Values*> output(descriptions.size());
+    std::vector<Values> scratch;
+    if (requested) scratch.reserve(program.order.size());
     Indices restore;
     for (auto id : program.order) {
         const auto& d = descriptions[id];
         const auto& plan = program.plans[id];
         const auto& name = program.explicit_ir.columns[id].name;
+        auto& values = plan.selected ? table.columns[name] : scratch.emplace_back();
+        values.resize(rows);
+        output[id] = &values;
+        if (decode_stream(plan, bytes, values, d, predictive_v1)) restore.push_back(id);
+        if (!plan.selected) continue;
         auto& spec = table.schema[name];
         spec = {{"type", decimal_as_real(d.at("type"))}, {"scale", d.at("scale")}};
         for (auto key : {"prediction", "scale_group"}) if (d.contains(key)) spec[key] = d.at(key);
@@ -522,10 +549,6 @@ Table decode_columns(ByteSpan bytes, Json& header, size_t offset, const std::vec
             spec["encoding"] = "ratio_1000";
             spec["reference"] = d.at("reference");
         }
-        auto& values = table.columns[name];
-        values.resize(rows);
-        output[id] = &values;
-        if (decode_stream(plan, bytes, values, d, predictive_v1)) restore.push_back(id);
     }
     const ColumnReader read = [&](size_t col, size_t row) { return (*output[col])[row]; };
     for (size_t row = predictive_v1 ? 1 : 0; row < rows && !restore.empty(); ++row) {
@@ -535,14 +558,8 @@ Table decode_columns(ByteSpan bytes, Json& header, size_t offset, const std::vec
             if (plan.numeric && row >= plan.numeric->path().lookback)
                 value = plan.numeric->decode(value, row, read, plan.parameters);
             else if (plan.ratio)
-                value = checked(__int128(value) * read(plan.dependencies.front().column, row));
+                value = checked(__int128(value) * read(plan.ratio->column, row));
         }
-    }
-    if (requested) for (auto id : program.order) {
-        const auto& name = program.explicit_ir.columns[id].name;
-        if (std::find(requested->begin(), requested->end(), name) != requested->end()) continue;
-        table.columns.erase(name);
-        table.schema.erase(name);
     }
     return table;
 }
