@@ -1,6 +1,7 @@
 #pragma once
 #include "dsl.hpp"
 #include <cstdint>
+#include <map>
 #include <span>
 
 namespace mktpack::dsl {
@@ -87,6 +88,20 @@ struct TargetPath {
     // 参数槽由目标列和节点编号共同标识，在不同数据块内分别绑定。
     std::vector<NodeId> parameters{};
 };
+
+namespace detail {
+class PathChoices {
+    const ProgramIR* program;
+    std::map<NodeId, std::size_t> choices;
+
+public:
+    PathChoices(const ProgramIR& ir, Position at, std::span<const Choice> selected);
+    std::optional<std::size_t> find(Operand ref) const;
+    Operand require(Operand ref) const;
+};
+
+TargetPath target_path(const ProgramIR& program, const TargetIR& target, const PathChoices& choices);
+}
 
 ProgramIR compile(const Scope& syntax, std::span<const InputColumn> columns);
 

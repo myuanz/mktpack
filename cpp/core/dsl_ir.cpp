@@ -11,6 +11,30 @@ namespace mktpack::dsl {
 CompileError::CompileError(Position pos, const std::string& message)
     : std::runtime_error(std::to_string(pos.line) + ":" + std::to_string(pos.column) + " " + message), at(pos) {}
 
+detail::PathChoices::PathChoices(const ProgramIR& ir, Position at, std::span<const Choice> selected)
+    : program(&ir) {
+    for (auto [id, index] : selected) {
+        if (id >= ir.nodes.size()) throw CompileError(at, "未知候选节点");
+        const auto& n = ir.nodes[id];
+        if ((n.op != Op::Smallest && n.op != Op::FirstPossible) || index >= n.args.size())
+            throw CompileError(n.at, "候选编号无效");
+        if (!choices.emplace(id, index).second) throw CompileError(n.at, "重复的候选选择");
+    }
+}
+
+std::optional<std::size_t> detail::PathChoices::find(Operand ref) const {
+    auto found = choices.find(ref.node);
+    if (found != choices.end()) return found->second;
+    if (program->nodes[ref.node].args.size() == 1) return 0;
+    return {};
+}
+
+Operand detail::PathChoices::require(Operand ref) const {
+    auto index = find(ref);
+    if (!index) throw CompileError(ref.at, "缺少候选选择");
+    return program->nodes[ref.node].args[*index];
+}
+
 namespace {
 using Kind = ValueKind;
 using Names = std::map<std::string, std::size_t, std::less<>>;
@@ -601,7 +625,7 @@ public:
 class PathWalker {
     const ProgramIR& program;
     const TargetIR& target;
-    std::map<NodeId, std::size_t> choices;
+    const detail::PathChoices& choices;
     std::set<std::pair<NodeId, std::size_t>> seen;
     std::map<std::pair<ColumnId, std::size_t>, Position> dependencies;
     std::set<NodeId> parameters;
@@ -628,11 +652,8 @@ class PathWalker {
                 break;
             case Op::Smallest:
             case Op::FirstPossible: {
-                auto found = choices.find(ref.node);
-                if (found != choices.end()) return walk(n.args[found->second], lookback);
-                if (n.args.size() == 1) return walk(n.args.front(), lookback);
-                if (fixed_only) return false;
-                throw CompileError(ref.at, "缺少候选选择");
+                if (fixed_only && !choices.find(ref)) return false;
+                return walk(choices.require(ref), lookback);
             }
             default: break;
         }
@@ -641,16 +662,8 @@ class PathWalker {
     }
 
 public:
-    PathWalker(const ProgramIR& ir, const TargetIR& root, std::span<const Choice> selected, bool require_fixed)
-        : program(ir), target(root), fixed_only(require_fixed) {
-        for (auto [id, index] : selected) {
-            if (id >= program.nodes.size()) throw CompileError(target.at, "未知候选节点");
-            const auto& n = program.nodes[id];
-            if ((n.op != Op::Smallest && n.op != Op::FirstPossible) || index >= n.args.size())
-                throw CompileError(n.at, "候选编号无效");
-            if (!choices.emplace(id, index).second) throw CompileError(n.at, "重复的候选选择");
-        }
-    }
+    PathWalker(const ProgramIR& ir, const TargetIR& root, const detail::PathChoices& selected, bool require_fixed)
+        : program(ir), target(root), choices(selected), fixed_only(require_fixed) {}
 
     std::optional<TargetPath> run() {
         if (!walk(target.result)) return {};
@@ -685,11 +698,16 @@ void check_cycles(const ProgramIR& program, std::span<const TargetPath> paths) {
 }
 }
 
+TargetPath detail::target_path(const ProgramIR& program, const TargetIR& target, const PathChoices& choices) {
+    return *PathWalker(program, target, choices, false).run();
+}
+
 ProgramIR compile(const Scope& syntax, std::span<const InputColumn> columns) {
     auto program = Compiler(columns).run(syntax);
     std::vector<TargetPath> fixed;
+    const detail::PathChoices choices(program, {}, {});
     for (const auto& target : program.targets)
-        if (auto path = PathWalker(program, target, {}, true).run()) fixed.push_back(std::move(*path));
+        if (auto path = PathWalker(program, target, choices, true).run()) fixed.push_back(std::move(*path));
     check_cycles(program, fixed);
     return program;
 }
@@ -707,7 +725,7 @@ std::vector<TargetPath> select_paths(const ProgramIR& program,
     for (const auto& target : program.targets) {
         auto found = selected.find(target.column);
         auto choices = found == selected.end() ? std::span<const Choice>{} : found->second;
-        paths.push_back(*PathWalker(program, target, choices, false).run());
+        paths.push_back(detail::target_path(program, target, detail::PathChoices(program, target.at, choices)));
     }
     check_cycles(program, paths);
     return paths;
