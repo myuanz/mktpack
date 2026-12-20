@@ -1,0 +1,97 @@
+#pragma once
+#include "dsl.hpp"
+#include <cstdint>
+#include <span>
+
+namespace mktpack::dsl {
+
+struct CompileError : std::runtime_error {
+    Position at;
+    CompileError(Position at, const std::string& message);
+};
+
+using NodeId = std::size_t;
+using ColumnId = std::size_t;
+
+enum class ValueKind {
+    Integer, Real, Timestamp, Quotient, SignedStream, Unsigned, Bytes, Layout
+};
+
+struct ValueType {
+    ValueKind kind;
+    std::size_t scale = 0;
+    std::size_t extent = 0; // 标量的长度为 0
+    bool operator==(const ValueType&) const = default;
+};
+
+struct InputColumn {
+    std::string name;
+    ValueType type;
+};
+
+enum class Op {
+    Literal, Column, Parameter, History, Vector,
+    Negate, Add, Subtract, Multiply, Divide, Min, Max, Trunc,
+    Find, FindNonzero, Get, Round, Median,
+    Smallest, FirstPossible, Constant, Changes, Gcd, Zigzag, Bitplane, Byteplane, Zstd
+};
+
+struct Operand {
+    NodeId node;
+    Position at;
+};
+
+struct Node {
+    Op op;
+    ValueType type;
+    Position at;
+    std::vector<Operand> args; // 参数节点无操作数时由外部提供
+    std::int64_t literal = 0;
+    ColumnId column = 0;
+    std::string parameter{};
+};
+
+struct TargetIR {
+    ColumnId column;
+    Position at;
+    Operand result;
+};
+
+struct ProgramIR {
+    std::vector<InputColumn> columns;
+    std::vector<Node> nodes;
+    std::vector<TargetIR> targets;
+};
+
+struct Choice {
+    NodeId node;
+    std::size_t index;
+};
+
+struct TargetSelection {
+    ColumnId column;
+    std::vector<Choice> choices;
+};
+
+struct ColumnDependency {
+    ColumnId column;
+    std::size_t lookback;
+    Position at;
+};
+
+struct TargetPath {
+    ColumnId column;
+    std::vector<ColumnDependency> dependencies{};
+    std::size_t lookback = 0;
+    bool uses_current_target = false; // 残差中的待恢复值
+    // 参数槽由目标列和节点编号共同标识，在不同数据块内分别绑定。
+    std::vector<NodeId> parameters{};
+};
+
+ProgramIR compile(const Scope& syntax, std::span<const InputColumn> columns);
+
+// 只需指定选中路径上的多分支节点。校验各目标所选路径的同行依赖。
+std::vector<TargetPath> select_paths(const ProgramIR& program,
+                                     std::span<const TargetSelection> selections = {});
+
+}
