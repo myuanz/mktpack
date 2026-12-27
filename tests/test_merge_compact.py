@@ -199,6 +199,27 @@ def test_binance_package_auto_splits_hot_and_cold(tmp_path):
     check_ok(pkg)
 
 
+def test_merge_zip_members(tmp_path):
+    root, package = tmp_path/'dataset', tmp_path/'release.zip'
+    with init_loose_dataset(root) as db:
+        add_mkp(root, db, 'kline', 'BTCUSDT', 20240101, [ms('2024-01-01')], ['1.0'])
+    with zipfile.ZipFile(package, 'w') as z:
+        z.writestr('说明/', b'')
+        z.writestr('说明/meta.json', '{}')
+        z.writestr('说明/记录.txt', b'item\n'*100000, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr('./meta.json', json.dumps({'to': 'v1', 'script': 'apply.py'}))
+        z.writestr('apply.py', "import pathlib, sys\n"
+                   "assert (pathlib.Path(sys.argv[2])/'说明/记录.txt').read_bytes() == b'item\\n'*100000\n")
+    env = dict(os.environ, MKTPACK_PYTHON=sys.executable)
+    assert cli(root, 'merge', package, env=env)['version'] == 'v1'
+
+    with zipfile.ZipFile(package, 'w') as z:
+        z.writestr('meta.json', json.dumps({'to': 'v2'}))
+        z.writestr('../other', 'data')
+    cli(root, 'merge', package, error='非法越界路径')
+    assert mktpack.meta(root)['version'] == 'v1'
+
+
 def test_merge_zips_scripts_and_remote_manifest(tmp_path):
     # 准备 3 个版本的增量数据
     base_loose = tmp_path / 'base-loose'

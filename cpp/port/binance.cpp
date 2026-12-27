@@ -3,7 +3,7 @@
 #include "../storage/store.hpp"
 #include <mktpack/decimal.hpp>
 #include <sqlite3.h>
-#include <miniz.h>
+#include "archive_reader.hpp"
 #include <pugixml.hpp>
 #include <chrono>
 #include <fstream>
@@ -212,25 +212,10 @@ std::vector<std::string> list(const std::string& prefix,bool directories=false) 
 }
 
 std::string unzip(const std::string& bytes) {
-    mz_zip_archive archive{};
-    if (!mz_zip_reader_init_mem(&archive,bytes.data(),bytes.size(),0)) throw std::runtime_error("ZIP 错误");
-    std::string result;
-    for (mz_uint i=0;i<mz_zip_reader_get_num_files(&archive);++i) {
-        mz_zip_archive_file_stat stat{};
-        mz_zip_reader_file_stat(&archive,i,&stat);
-        if (!std::string(stat.m_filename).ends_with(".csv")) continue;
-        size_t size=0;
-        void* data=mz_zip_reader_extract_to_heap(&archive,i,&size,0);
-        if (!data) {
-            mz_zip_reader_end(&archive);
-            throw std::runtime_error("ZIP 解压失败");
-        }
-        result.assign((char*)data,size);
-        mz_free(data);
-        break;
-    }
-    mz_zip_reader_end(&archive);
-    return result;
+    port::ArchiveReader zip(bytes.data(),bytes.size());
+    while (zip.next())
+        if (zip.regular() && zip.name().ends_with(".csv")) return zip.text();
+    return {};
 }
 
 std::string source(const fs::path& cache, const std::string& key) {

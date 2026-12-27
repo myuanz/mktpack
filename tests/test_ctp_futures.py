@@ -4,6 +4,7 @@ import json
 import shutil
 import sqlite3
 import subprocess
+import tarfile
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -45,6 +46,51 @@ def tick(market: str, symbol: str, time: int, price: str, volume: int, unique: s
 def cli(root: Path, *args: str) -> dict:
     command = [shutil.which('mkt'), '--root', str(root), *map(str, args)]
     return json.loads(subprocess.run(command, capture_output=True, check=True, text=True, encoding='utf-8').stdout)
+
+
+@pytest.mark.parametrize('compression', [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED])
+def test_zip_csv_selection_and_chunks(tmp_path, compression):
+    mirror, root = tmp_path/'mirror', tmp_path/'data'
+    path = mirror/'nfs_rq/tick/future/2026/FUTURE_TICK_AP_20261102.csv.zip'
+    path.parent.mkdir(parents=True)
+    row = tick('CZCE', 'AP701', 1793581200000, '6600', 1)
+    data = io.StringIO()
+    writer = csv.DictWriter(data, list(row))
+    writer.writeheader()
+    for volume in range(2000):
+        writer.writerow(dict(row, volume=volume))
+    raw = data.getvalue().rstrip('\r\n').encode()
+    member = '行情/' + path.stem.lower()
+    with zipfile.ZipFile(path, 'w', compression) as z:
+        z.writestr('other.csv', 'ignore')
+        z.writestr(member, raw)
+        compressed = z.getinfo(member).compress_size
+    profile = tmp_path/'profile.json'
+    result = cli(root, 'ctp-futures', 'import', mirror, '--profile', profile)
+    assert result['rows'] == 2000
+    counters = json.loads(profile.read_text())['counters']
+    assert counters['csv_compressed_bytes'] == compressed
+    assert counters['csv_bytes'] == len(raw)
+    table = mktpack.open(root)['tick'].read(symbol='AP2701', columns=['volume'])
+    assert table['volume'].to_pylist() == list(range(2000))
+
+
+def test_zip_crc_failure_allows_retry(tmp_path):
+    mirror, root = tmp_path/'mirror', tmp_path/'data'
+    path = mirror/'nfs_rq/tick/future/2026/FUTURE_TICK_AP_20261102.csv.zip'
+    path.parent.mkdir(parents=True)
+    row = tick('CZCE', 'AP701', 1793581200000, '6600', 1)
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_STORED) as z:
+        z.writestr(path.stem, ','.join(row) + '\n' + ','.join(map(str, row.values())))
+    original = path.read_bytes()
+    # 仍为合法价格，仅 ZIP 的 CRC 可以发现差异
+    path.write_bytes(original.replace(b'6600', b'6601', 1))
+    args = ['ctp-futures', 'import', mirror]
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        cli(root, *args)
+    assert 'CRC' in exc.value.stderr
+    path.write_bytes(original)
+    assert cli(root, *args)['rows'] == 1
 
 
 def test_subset_incremental_tick_import_and_archive(tmp_path):
@@ -296,3 +342,45 @@ def test_expired_contract_archives_without_new_sources(tmp_path):
     assert mktpack.open(root)['tick'].read(symbol='CU2612').num_rows == 1
     counters = json.loads(profile.read_text())['counters']
     assert counters['month_days'] == counters['year_days'] == 1
+
+
+def test_daily_tar_incremental(tmp_path):
+    mirror, root = tmp_path/'mirror', tmp_path/'data'
+    mirror.mkdir()
+    path = mirror/'20261221.tar.gz'
+    columns = ('Symbol Exchange TradingDate TradingTime OpenPrice LastPrice HighPrice LowPrice '
+               'PriceUpLimit PriceDownLimit TotalVolume PreTotalPosition TotalPosition Turnover '
+               'SettlePrice PreSettlePrice ClosePrice PreClosePrice').split()
+    columns += [f'{side}{field}0{i}' for side in ('Buy', 'Sell')
+                for field in ('Price', 'Volume') for i in range(1, 6)]
+    with tarfile.open(path, 'w:gz') as bundle:
+        for symbol, exchange in [('MA705', 'CZCE'), ('cu2701', 'SHFE')]:
+            data = io.StringIO()
+            writer = csv.writer(data)
+            writer.writerow(columns)
+            for volume in [4, 5]:
+                writer.writerow([symbol, exchange, 20261221, '2026-12-18 21:00:01.300',
+                                 10, 10.25, 11, 9, 12, 8, volume, 200, 205, 410.5,
+                                 0, 9.5, 0, 9.75, *range(1, 21)])
+            raw = data.getvalue().encode()
+            entry = tarfile.TarInfo('MA2705.csv' if symbol == 'MA705' else 'cu2701.csv')
+            entry.size = len(raw)
+            bundle.addfile(entry, io.BytesIO(raw))
+
+    def run(source, *args):
+        return cli(root, 'ctp-futures', 'import', source, *args)
+
+    assert run(mirror, '--end', '2026-12-21')['rows'] == 0
+    assert run(path, '--symbols', 'MA2705')['rows'] == 2
+    assert run(mirror, '--start', '2026-12-21')['rows'] == 2
+    assert run(path)['skipped'] == 1
+    row = tick('SHFE', 'cu2701', 1, '100', 1)
+    archive(mirror/'nfs_rq/tick/future/2026/12/21/FUTURE_TICK_SHFE_cu_20261221.csv.zip', list(row), [row])
+    assert run(mirror)['skipped'] == 2
+    table = mktpack.open(root)['tick'].read(symbol='MA2705')
+    assert table['time'].to_pylist() == [datetime(2026, 12, 18, 13, 0, 1, 300000, UTC)]*2
+    assert table['trading_day'].to_pylist() == [20261221]*2
+    assert table['volume'].to_pylist() == [4, 5]
+    for key, value in [('last_price', 10.25), ('turnover', 410.5), ('open_interest', 205),
+                       ('bid_price1', 1), ('bid_volume5', 10), ('ask_price1', 11), ('ask_volume5', 20)]:
+        assert table[key].to_pylist() == [value]*2

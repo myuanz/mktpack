@@ -1,6 +1,6 @@
 #include <mktpack/update.hpp>
 #include <mktpack/binance.hpp>
-#include <miniz.h>
+#include "archive_reader.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -39,42 +39,20 @@ std::string resolve_url(const std::string& base_url, const std::string& rel) {
 }
 
 Json read_zip_meta(const fs::path& zip_path) {
-    mz_zip_archive archive{};
-    const auto path_str = utf8_string(zip_path);
-    if (!mz_zip_reader_init_file(&archive, path_str.c_str(), 0))
-        throw std::runtime_error("无法打开 ZIP 更新包：" + zip_path.string());
-
-    Json meta;
-    bool found = false;
-    const mz_uint count = mz_zip_reader_get_num_files(&archive);
-    for (mz_uint i = 0; i < count; ++i) {
-        mz_zip_archive_file_stat stat{};
-        if (!mz_zip_reader_file_stat(&archive, i, &stat)) continue;
-        std::string name = stat.m_filename;
-        if (name == "meta.json" || name == "./meta.json") {
-            size_t size = 0;
-            void* data = mz_zip_reader_extract_to_heap(&archive, i, &size, 0);
-            if (!data) {
-                mz_zip_reader_end(&archive);
-                throw std::runtime_error("解压 meta.json 失败：" + zip_path.string());
-            }
-            const std::string text(static_cast<const char*>(data), size);
-            mz_free(data);
-            meta = Json::parse(text);
-            found = true;
-            break;
-        }
+    port::ArchiveReader zip(zip_path);
+    while (zip.next()) {
+        if (!zip.regular() || (zip.name() != "meta.json" && zip.name() != "./meta.json")) continue;
+        auto meta = Json::parse(zip.text());
+        if (!meta.is_object() || !meta.contains("to") || !meta.at("to").is_string() || meta.at("to").get<std::string>().empty())
+            throw std::runtime_error("meta.json 缺少有效的 to 版本号：" + utf8_string(zip_path));
+        return meta;
     }
-    mz_zip_reader_end(&archive);
-    if (!found) throw std::runtime_error("ZIP 更新包缺少根目录 meta.json：" + zip_path.string());
-    if (!meta.is_object() || !meta.contains("to") || !meta.at("to").is_string() || meta.at("to").get<std::string>().empty())
-        throw std::runtime_error("meta.json 缺少有效的 to 版本号：" + zip_path.string());
-    return meta;
+    throw std::runtime_error("ZIP 更新包缺少根目录 meta.json：" + utf8_string(zip_path));
 }
 
 fs::path safe_join(const fs::path& base, const std::string& entry_name) {
     const fs::path rel = utf8_path(entry_name);
-    if (rel.is_absolute()) throw std::runtime_error("ZIP 包含非法绝对路径：" + entry_name);
+    if (rel.has_root_path()) throw std::runtime_error("ZIP 包含非法绝对路径：" + entry_name);
     fs::path clean;
     for (const auto& part : rel) {
         if (part == "..") throw std::runtime_error("ZIP 包含非法越界路径：" + entry_name);
@@ -85,31 +63,20 @@ fs::path safe_join(const fs::path& base, const std::string& entry_name) {
 }
 
 void extract_zip(const fs::path& zip_path, const fs::path& dest_dir) {
-    mz_zip_archive archive{};
-    const auto path_str = utf8_string(zip_path);
-    if (!mz_zip_reader_init_file(&archive, path_str.c_str(), 0))
-        throw std::runtime_error("无法打开 ZIP 更新包：" + zip_path.string());
-    try {
-        const mz_uint count = mz_zip_reader_get_num_files(&archive);
-        for (mz_uint i = 0; i < count; ++i) {
-            mz_zip_archive_file_stat stat{};
-            if (!mz_zip_reader_file_stat(&archive, i, &stat))
-                throw std::runtime_error("读取 ZIP 条目失败：" + zip_path.string());
-            const auto out_path = safe_join(dest_dir, stat.m_filename);
-            if (mz_zip_reader_is_file_a_directory(&archive, i)) {
-                fs::create_directories(out_path);
-                continue;
-            }
-            if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path());
-            const auto out_str = utf8_string(out_path);
-            if (!mz_zip_reader_extract_to_file(&archive, i, out_str.c_str(), 0))
-                throw std::runtime_error("解压文件失败：" + std::string(stat.m_filename));
+    port::ArchiveReader zip(zip_path);
+    while (zip.next()) {
+        const auto out_path = safe_join(dest_dir, std::string(zip.name()));
+        if (zip.directory()) {
+            fs::create_directories(out_path);
+            continue;
         }
-    } catch (...) {
-        mz_zip_reader_end(&archive);
-        throw;
+        if (!zip.regular()) throw std::runtime_error("更新包包含非常规文件：" + std::string(zip.name()));
+        fs::create_directories(out_path.parent_path());
+        std::ofstream output(out_path, std::ios::binary);
+        zip.read([&](std::string_view data) { output.write(data.data(), data.size()); });
+        output.close();
+        if (!output) throw std::runtime_error("写入更新文件失败：" + utf8_string(out_path));
     }
-    mz_zip_reader_end(&archive);
 }
 
 bool matches_from(const Json& from_spec, const std::optional<std::string>& current) {

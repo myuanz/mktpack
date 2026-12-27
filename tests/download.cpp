@@ -8,14 +8,24 @@ int requests=0;
 std::vector<std::string> requested_urls;
 void expect(bool ok, const char* message) { if(!ok) throw std::runtime_error(message); }
 std::string zipped(const std::string& text) {
-    mz_zip_archive archive{};
-    mz_zip_writer_init_heap(&archive,0,0);
-    mz_zip_writer_add_mem(&archive,"data.csv",text.data(),text.size(),MZ_BEST_SPEED);
-    void* p=nullptr; size_t size=0;
-    mz_zip_writer_finalize_heap_archive(&archive,&p,&size);
-    std::string result((char*)p,size);
-    mz_free(p);
-    mz_zip_writer_end(&archive);
+    std::string result(text.size()+4096,'\0');
+    size_t size=0;
+    std::unique_ptr<archive,decltype(&archive_write_free)> zip(archive_write_new(),archive_write_free);
+    expect(archive_write_set_format_zip(zip.get())==ARCHIVE_OK,"ZIP 写入格式");
+    expect(archive_write_open_memory(zip.get(),result.data(),result.size(),&size)==ARCHIVE_OK,"ZIP 写入缓冲");
+    auto add=[&](const char* name,std::string_view data){
+        std::unique_ptr<archive_entry,decltype(&archive_entry_free)> entry(archive_entry_new(),archive_entry_free);
+        archive_entry_set_pathname(entry.get(),name);
+        archive_entry_set_filetype(entry.get(),AE_IFREG);
+        archive_entry_set_size(entry.get(),data.size());
+        expect(archive_write_header(zip.get(),entry.get())==ARCHIVE_OK,"ZIP 成员头");
+        expect(archive_write_data(zip.get(),data.data(),data.size())==la_ssize_t(data.size()),"ZIP 成员内容");
+    };
+    add("README","ignore");
+    add("folder/data.csv",text);
+    add("extra.csv","ignore");
+    expect(archive_write_close(zip.get())==ARCHIVE_OK,"完成 ZIP");
+    result.resize(size);
     return result;
 }
 std::string listing(const std::vector<std::string>& keys) {

@@ -98,13 +98,13 @@ int main(int argc, char** argv) {
     mktpack::ctp_futures::Options ctp_options;
     auto ctp=app.add_subcommand("ctp-futures","国内期货时序数据");
     auto check_ctp=ctp->add_subcommand("check","检查数据集索引与载荷");
-    auto import_ticks=ctp->add_subcommand("import","导入镜像中的完整期货 tick ZIP");
-    import_ticks->add_option("mirror",ctp_options.mirror,"包含 nfs_rq*/tick/future 的镜像目录")->required();
+    auto import_ticks=ctp->add_subcommand("import","导入期货 tick 品种 ZIP 或日包");
+    import_ticks->add_option("mirror",ctp_options.mirror,"镜像目录、日包目录或 YYYYMMDD.tar.gz 文件")->required();
     import_ticks->add_option("--start",ctp_options.start,"起始交易日（含）");
     import_ticks->add_option("--end",ctp_options.end,"结束交易日（不含）");
     import_ticks->add_option("--symbols",ctp_options.symbols,"标准合约代码")->expected(-1);
     import_ticks->add_option("--jobs",ctp_options.jobs,"解压与编码线程数（默认 16）")->check(CLI::PositiveNumber);
-    import_ticks->add_option("--readers",ctp_options.readers,"ZIP 读取线程数（默认 1）")->check(CLI::PositiveNumber);
+    import_ticks->add_option("--readers",ctp_options.readers,"源包读取线程数（默认 1）")->check(CLI::PositiveNumber);
     import_ticks->add_option("--profile",ctp_options.profile,"写入分阶段性能记录 JSON");
     auto packing=app.add_subcommand("package","打包为 SQLite 载荷分卷");
     std::string destination, maximum="8GiB", package_start, package_end;

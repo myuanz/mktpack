@@ -2,7 +2,7 @@
 #include <mktpack/decimal.hpp>
 #include "../storage/database.hpp"
 #include "../storage/store.hpp"
-#include <miniz.h>
+#include "archive_reader.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -207,13 +207,40 @@ void split_row(View line,Row& fields) {
     }
 }
 
+// 品种 ZIP 和合约快照按外层文件名选取成员，忽略目录和大小写。
+template<class Visit>
+void read_csv_files(const fs::path& path,std::span<const uint8_t> bytes,bool daily,Visit visit) {
+    using port::ArchiveReader;
+    std::string member;
+    try {
+        ArchiveReader input(bytes.data(),bytes.size(),daily?ArchiveReader::Format::TarGzip:ArchiveReader::Format::Zip);
+        const auto target=daily?std::string{}:upper(utf8_string(path.stem()));
+        bool found=false;
+        while (input.next()) {
+            if (!input.regular()) continue;
+            const auto name=input.name();
+            if (daily) {
+                if (!name.ends_with(".csv")) continue;
+            } else if (upper(name.substr(name.find_last_of("/\\:")+1))!=target) continue;
+            member=name;
+            visit(input);
+            if (!daily) return;
+            found=true;
+            member.clear();
+        }
+        if (!daily) throw std::runtime_error("ZIP 缺少 "+utf8_string(path.stem()));
+        if (!found) throw std::runtime_error("日包缺少 CSV");
+    } catch (const std::exception& ex) {
+        throw std::runtime_error(utf8_string(path)+(member.empty()?"":"/"+member)+"："+ex.what());
+    }
+}
+
 class CsvInput {
 public:
-    struct Stats {uint64_t lines=0,compressed=0,uncompressed=0,parse_ns=0;};
+    struct Stats {uint64_t lines=0,uncompressed=0,parse_ns=0;};
 private:
     std::string pending;
     std::function<void(const Row&)> visit;
-    std::exception_ptr error;
     Row fields;
     bool measure=false;
     Stats stats;
@@ -224,49 +251,24 @@ private:
         visit(fields);
         ++stats.lines;
     }
-    static size_t chunk(void* opaque,mz_uint64,const void* bytes,size_t size) {
-        auto& csv=*static_cast<CsvInput*>(opaque);
-        const auto started=csv.measure?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-        try {
-            View input(static_cast<const char*>(bytes),size);
-            size_t end;
-            while ((end=input.find('\n'))!=input.npos) {
-                auto part=input.substr(0,end);
-                if (csv.pending.empty()) csv.line(part);
-                else {csv.pending.append(part); csv.line(csv.pending); csv.pending.clear();}
-                input.remove_prefix(end+1);
-            }
-            csv.pending.append(input);
-            if(csv.measure)csv.stats.parse_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-started).count();
-            return size;
-        } catch (...) {
-            if(csv.measure)csv.stats.parse_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-started).count();
-            csv.error=std::current_exception();return 0;
-        }
-    }
 public:
     explicit CsvInput(std::function<void(const Row&)> visitor,bool timed=false):visit(std::move(visitor)),measure(timed) {}
-    Stats read(const fs::path& path,std::vector<uint8_t> bytes) {
-        mz_zip_archive zip{};
-        if (!mz_zip_reader_init_mem(&zip,bytes.data(),bytes.size(),0)) throw std::runtime_error("无法打开 ZIP："+path.string());
-        try {
-            const auto member=path.stem().string();
-            const auto i=mz_zip_reader_locate_file(&zip,member.c_str(),nullptr,MZ_ZIP_FLAG_IGNORE_PATH);
-            if (i<0) throw std::runtime_error("ZIP 缺少 "+member);
-            mz_zip_archive_file_stat stat{};
-            if(!mz_zip_reader_file_stat(&zip,i,&stat))throw std::runtime_error("ZIP 无法读取成员信息");
-            stats.compressed=stat.m_comp_size;stats.uncompressed=stat.m_uncomp_size;
-            const auto ok=mz_zip_reader_extract_to_callback(&zip,i,chunk,this,0);
-            if (error) std::rethrow_exception(error);
-            if (!ok) throw std::runtime_error("ZIP 解压失败");
-            const auto started=measure?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-            line(pending);
-            if(measure)stats.parse_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-started).count();
-        } catch (const std::exception& ex) {
-            mz_zip_reader_end(&zip);
-            throw std::runtime_error(path.string()+"："+ex.what());
-        }
-        mz_zip_reader_end(&zip);
+    Stats read(port::ArchiveReader& input) {
+        using Clock=std::chrono::steady_clock;
+        input.read([&](View chunk) {
+            const auto start=measure?Clock::now():Clock::time_point{};
+            stats.uncompressed+=chunk.size();
+            size_t end;
+            while ((end=chunk.find('\n'))!=chunk.npos) {
+                const auto part=chunk.substr(0,end);
+                if (pending.empty()) line(part);
+                else {pending.append(part);line(pending);pending.clear();}
+                chunk.remove_prefix(end+1);
+            }
+            pending.append(chunk);
+            if (measure) stats.parse_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
+        });
+        line(pending);
         return stats;
     }
 };
@@ -313,7 +315,7 @@ class Catalog {
                     date_number(std::string(r.at(open))),end});
             expirations[canonical]=std::max(expirations[canonical],end);
         });
-        csv.read(path,read_file_bytes(path));
+        read_csv_files(path,read_file_bytes(path),false,[&](port::ArchiveReader& input){csv.read(input);});
     }
 public:
     explicit Catalog(const std::vector<fs::path>& roots) {
@@ -410,15 +412,44 @@ DecimalInteger decimal(View text) {
     return decimal_integer(text);
 }
 
+// 日包的 TradingTime 是北京时间，包含夜盘实际发生的自然日。
+int64_t daily_time(View text) {
+    using namespace std::chrono;
+    if (text.size()!=23 || text[10]!=' ' || text[13]!=':' || text[16]!=':' || text[19]!='.')
+        throw std::runtime_error("无效 TradingTime："+std::string(text));
+    const auto date=year(int(integer(text.substr(0,4))))/unsigned(integer(text.substr(5,2)))/unsigned(integer(text.substr(8,2)));
+    if (!date.ok()) throw std::runtime_error("无效 TradingTime："+std::string(text));
+    const auto time=sys_days(date)+hours(integer(text.substr(11,2))-8)+minutes(integer(text.substr(14,2)))
+                    +seconds(integer(text.substr(17,2)))+milliseconds(integer(text.substr(20)));
+    return time.time_since_epoch().count();
+}
+
+std::string daily_column(const std::string& name) {
+    static const std::map<std::string,std::string> columns={
+        {"time","TradingTime"},{"volume","TotalVolume"},{"turnover","Turnover"},
+        {"open_interest","TotalPosition"},{"pre_open_interest","PreTotalPosition"},
+        {"last_price","LastPrice"},{"open_price","OpenPrice"},{"highest_price","HighPrice"},
+        {"lowest_price","LowPrice"},{"close_price","ClosePrice"},{"settlement_price","SettlePrice"},
+        {"upper_limit_price","PriceUpLimit"},{"lower_limit_price","PriceDownLimit"},
+        {"pre_settlement_price","PreSettlePrice"},{"pre_close_price","PreClosePrice"}
+    };
+    if (name.starts_with("bid_") || name.starts_with("ask_"))
+        return std::string(name.starts_with("bid_")?"Buy":"Sell")+(name[4]=='p'?"Price0":"Volume0")+name.back();
+    return columns.at(name);
+}
+
 struct Values {std::vector<int64_t> data;int scale=0;};
 struct DayBlock {
     Contract contract;
     std::vector<Values> columns;
-    void append(const Row& row,const std::vector<Field>& fields,const std::vector<size_t>& positions,int day) {
-        for (size_t i=0;i<columns.size();++i) {
+    void append(const Row& row,const std::vector<Field>& fields,const std::vector<size_t>& positions,int day,bool daily) {
+        const auto time=row.at(positions[0]);
+        columns[0].data.push_back(daily?daily_time(time):integer(time));
+        columns[1].data.push_back(day);
+        for (size_t i=2;i<columns.size();++i) {
             auto& col=columns[i];
             if (!fields[i].decimal) {
-                col.data.push_back(i==1?day:integer(row.at(positions[i])));
+                col.data.push_back(integer(row.at(positions[i])));
                 continue;
             }
             const auto n=decimal(row.at(positions[i]));
@@ -450,7 +481,7 @@ struct DayBlock {
     }
 };
 
-struct Source {fs::path path;std::string series;int day;};
+struct Source {fs::path path;std::string series;int day;bool daily=false;};
 struct Stats {int64_t imported=0,skipped=0,blocks=0,rows=0;};
 
 std::string tick_volume(const std::string& symbol,int period) {
@@ -527,6 +558,18 @@ class SourceResults {
 
     PreparedSource prepare(const Source& source,std::vector<uint8_t> bytes) {
         auto source_timer=profile.scope(Stage::source_prepare);
+        PreparedSource prepared{source,{}};
+        read_csv_files(source.path,bytes,source.daily,[&](port::ArchiveReader& input){
+            const auto start=input.position();
+            prepare_csv(prepared,input);
+            if (!source.daily) profile.count(Counter::csv_compressed_bytes,input.position()-start);
+        });
+        if (source.daily) profile.count(Counter::csv_compressed_bytes,bytes.size());
+        return prepared;
+    }
+
+    void prepare_csv(PreparedSource& prepared,port::ArchiveReader& input) {
+        const auto& source=prepared.source;
         const auto day=existing.find(source.day);
         const auto* known=day==existing.end()?nullptr:&day->second;
         Header header;std::vector<size_t> positions;
@@ -537,10 +580,11 @@ class SourceResults {
         CsvInput csv([&](const Row& row){
             if (header.positions.empty()) {
                 header.set(row);
-                exchange=header.at("exchange_id"); instrument=header.at("instrument_id");
+                exchange=header.at(source.daily?"Exchange":"exchange_id");
+                instrument=header.at(source.daily?"Symbol":"instrument_id");
                 uid=header.positions.contains("unique_instrument_id")?header.at("unique_instrument_id"):row.size();
                 for (const auto& field:names)
-                    positions.push_back(field.name=="trading_day"?0:header.at(field.name=="time"?"trade_timestamp":field.name));
+                    positions.push_back(field.name=="trading_day"?0:header.at(source.daily?daily_column(field.name):field.name=="time"?"trade_timestamp":field.name));
                 return;
             }
             const auto exchange_name=row.at(exchange),instrument_name=row.at(instrument);
@@ -561,20 +605,18 @@ class SourceResults {
                     alias=by_id.emplace(std::move(key),&it->second).first;
                 }
             }
-            if (!alias->second->columns.empty()) alias->second->append(row,names,positions,source.day);
+            if (!alias->second->columns.empty()) alias->second->append(row,names,positions,source.day,source.daily);
         },profile.enabled());
         CsvInput::Stats csv_stats;
         {
             auto timer=profile.scope(Stage::zip_decode);
-            csv_stats=csv.read(source.path,std::move(bytes));
+            csv_stats=csv.read(input);
         }
         profile.add(Stage::csv_parse_build,std::chrono::nanoseconds(csv_stats.parse_ns));
         profile.count(Counter::csv_rows,csv_stats.lines?csv_stats.lines-1:0);
-        profile.count(Counter::csv_compressed_bytes,csv_stats.compressed);
         profile.count(Counter::csv_bytes,csv_stats.uncompressed);
         if (header.positions.empty()) throw std::runtime_error("缺少 CSV 表头："+source.path.string());
 
-        PreparedSource prepared{source,{}};
         for (auto& [symbol,block]:blocks) if (!block.columns.empty()) {
             Table table;
             {
@@ -595,7 +637,6 @@ class SourceResults {
             profile.count(Counter::mkp_bytes,bytes.size());
             prepared.blocks.push_back({symbol,std::move(scales),first,last,rows,std::move(bytes)});
         }
-        return prepared;
     }
 
     void read(std::stop_token stop) {
@@ -1111,8 +1152,7 @@ void compact_volumes(Database& db,Profile& profile,const Catalog& catalog,int to
     }
 }
 
-std::vector<Source> discover(const std::vector<fs::path>& roots,int start,int end,const std::set<std::string>& products) {
-    std::vector<Source> files;
+std::vector<Source> discover(std::vector<Source> files,const std::vector<fs::path>& roots,int start,int end,const std::set<std::string>& products) {
     for (const auto& root:roots) {
         const auto dir=root/"tick"/"future";
         auto accept=[&](const fs::directory_entry& entry) {
@@ -1164,19 +1204,31 @@ static Json import_ticks_impl(const Options& options,Profile& profile) {
     const int end=options.end.empty()?INT_MAX:date_number(options.end);
     if (start>=end) throw std::runtime_error("需要 start < end");
     std::vector<fs::path> roots;
-    for (const auto& entry:fs::directory_iterator(options.mirror)) {
+    std::vector<Source> daily;
+    bool has_daily=false;
+    auto add_daily=[&](const fs::path& path) {
+        const auto name=path.filename().string();
+        if (name.size()!=15 || !name.ends_with(".tar.gz") || name.find_first_not_of("0123456789")!=8) return;
+        has_daily=true;
+        const int day=date_number(name.substr(0,8));
+        if (start<=day && day<end) daily.push_back({path,"daily",day,true});
+    };
+    if (fs::is_regular_file(options.mirror)) add_daily(options.mirror);
+    else for (const auto& entry:fs::directory_iterator(options.mirror)) {
+        add_daily(entry.path());
         const auto& root=entry.path();
         if (root.filename().string().starts_with("nfs_rq") && fs::is_directory(root/"tick"/"future"))
             roots.push_back(root);
     }
+    if (roots.empty() && !has_daily) throw std::runtime_error("找不到 nfs_rq*/tick/future 或 YYYYMMDD.tar.gz 日包");
     std::sort(roots.rbegin(),roots.rend());
-    if (roots.empty()) throw std::runtime_error("镜像中找不到 nfs_rq*/tick/future");
+
     std::set<std::string> symbols;
     for (const auto& symbol:options.symbols) symbols.insert(upper(symbol));
     std::set<std::string> products;
     for (const auto& symbol:symbols) products.insert(symbol.substr(0,symbol.find_first_of("0123456789")));
     std::vector<Source> files;
-    {auto timer=profile.scope(Stage::discover);files=discover(roots,start,end,products);}
+    {auto timer=profile.scope(Stage::discover);files=discover(std::move(daily),roots,start,end,products);}
     std::unique_ptr<Catalog> catalog;
     {auto timer=profile.scope(Stage::catalog);catalog=std::make_unique<Catalog>(roots);}
     fs::create_directories(options.root);
