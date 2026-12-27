@@ -367,6 +367,7 @@ struct Program {
         auto& source = header.at("program");
         if (encoding) source["source"] = encoding->program;
         const bool predictive_v1 = header.value("column_version", 1) == 1;
+        auto* streams = encoding || predictive_v1 ? nullptr : &header.at("streams");
         const size_t rows = header.at("rows");
         auto inputs = input_columns(descriptions, predictive_v1);
         // 两段程序的同行依赖在选定路径后统一检查。
@@ -406,6 +407,7 @@ struct Program {
             auto& plan = plans[id];
             if (plan.ratio || plan.numeric) return;
             auto& d = descriptions[id];
+            if (streams) expand_column(d, (*streams)[id], rows);
             const auto* target = targets[id];
             if (d.value("layout", "") == "ratio_1000") {
                 check(!target, "重复的列编码目标");
@@ -614,8 +616,9 @@ Table decode_columns(ByteSpan bytes, Json& header, size_t offset, const std::vec
         header["program"] = {{"source", ""}, {"defaults", predictive_program(header.at("columns"))}};
     Program program(header, nullptr, nullptr, nullptr, requested);
     const auto& descriptions = header.at("columns");
+    const auto& sizes = predictive_v1 ? descriptions : header.at("streams");
     for (size_t i = 0; i < descriptions.size(); ++i) {
-        const size_t size = descriptions[i].at("size");
+        const size_t size = predictive_v1 ? sizes[i].at("size") : sizes[i].at(0);
         check(offset <= bytes.size() && size <= bytes.size() - offset, "载荷截断");
         program.plans[i].offset = offset;
         offset += size;

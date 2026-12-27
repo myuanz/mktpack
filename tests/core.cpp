@@ -24,23 +24,6 @@ int main() {
     const auto encoded_table=encode(table);
     expect(info(encoded_table)["columns"][0]["type"]=="real","新编码应将旧 decimal 升级为 real");
     expect(decode(encoded_table).columns==table.columns,"往返失败");
-    // 构造存量 decimal 标签字节流，验证向后兼容解析
-    {
-        auto h=info(encoded_table);
-        for (auto& col:h["columns"]) if (col["type"]=="real") col["type"]="decimal";
-        const auto h_text=h.dump();
-        uint32_t old_len=0;
-        for (int i=0;i<4;++i) old_len|=uint32_t(encoded_table[8+i])<<(8*i);
-        std::vector<uint8_t> legacy;
-        legacy.reserve(12+h_text.size()+(encoded_table.size()-12-old_len));
-        legacy.insert(legacy.end(),encoded_table.begin(),encoded_table.begin()+8);
-        const uint32_t new_len=static_cast<uint32_t>(h_text.size());
-        for (int i=0;i<4;++i) legacy.push_back(uint8_t(new_len>>(8*i)));
-        legacy.insert(legacy.end(),h_text.begin(),h_text.end());
-        legacy.insert(legacy.end(),encoded_table.begin()+12+old_len,encoded_table.end());
-        expect(info(legacy)["columns"][0]["type"]=="decimal","未构造出存量 decimal 头部");
-        expect(decode(legacy).columns==table.columns,"存量 decimal 文件头解析失败");
-    }
     auto combined=merge({table,table});
     expect(combined.columns.at("time")==std::vector<int64_t>{1,1,1,1,3,3},"合并排序失败");
 
@@ -134,19 +117,11 @@ int main() {
     bounds.columns["time"]={INT64_MIN,INT64_MAX};
     expect(decode(encode(bounds)).columns==bounds.columns,"时间差分溢出未回退直接编码");
 
-    // 验证 MKP 头部内置字典压缩以及对旧版明文 JSON 头的兼容性
+    // 验证写出的压缩头部。
     const auto fresh_block=encode(day);
     uint32_t compressed_hlen=0;
     for (unsigned i=0;i<4;++i) compressed_hlen|=uint32_t(fresh_block[8+i])<<(8*i);
     expect(compressed_hlen>=4 && fresh_block[12]==0x28 && fresh_block[13]==0xB5 &&
            fresh_block[14]==0x2F && fresh_block[15]==0xFD,"新编码 MKP 头部应使用 Zstd 压缩");
-    const std::string plain_json=block_info.dump();
-    expect(compressed_hlen<plain_json.size(),"压缩头部应显著小于明文 JSON");
-    std::vector<uint8_t> legacy(fresh_block.begin(),fresh_block.begin()+8);
-    const uint32_t plain_len=static_cast<uint32_t>(plain_json.size());
-    for (unsigned i=0;i<4;++i) legacy.push_back(uint8_t(plain_len>>(8*i)));
-    legacy.insert(legacy.end(),plain_json.begin(),plain_json.end());
-    legacy.insert(legacy.end(),fresh_block.begin()+12+compressed_hlen,fresh_block.end());
-    expect(info(legacy)==block_info,"旧版明文 JSON 头部解析失败");
-    expect(decode(legacy).columns==expected,"旧版明文 JSON 头部解码数据不一致");
+    expect(compressed_hlen<block_info.dump().size(),"压缩头部应显著小于具名 JSON");
 }

@@ -1,5 +1,6 @@
 #include "column_codec.hpp"
 #include "../cpp/storage/store.hpp"
+#include <zstd.h>
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -569,14 +570,64 @@ void schema_cases() {
     }
 }
 
-Bytes plain_header(const Json& header, std::span<const uint8_t> payload) {
-    const auto text = header.dump();
+Bytes with_header(std::span<const uint8_t> region, std::span<const uint8_t> payload) {
     Bytes bytes{'M','K','P','\r','\n',0x1a,'\n',0};
-    bytes.reserve(12 + text.size() + payload.size());
-    for (int b = 0; b < 4; ++b) bytes.push_back(text.size() >> (8 * b));
-    bytes.insert(bytes.end(), text.begin(), text.end());
+    bytes.reserve(12 + region.size() + payload.size());
+    for (int b = 0; b < 4; ++b) bytes.push_back(region.size() >> (8 * b));
+    bytes.insert(bytes.end(), region.begin(), region.end());
     bytes.insert(bytes.end(), payload.begin(), payload.end());
     return bytes;
+}
+
+Bytes plain_header(Json header, std::span<const uint8_t> payload) {
+    if (header.value("column_version", 1) == 2) detail::compact_columns(header);
+    const auto text = header.dump();
+    return with_header({reinterpret_cast<const uint8_t*>(text.data()), text.size()}, payload);
+}
+
+void compact_header() {
+    // 基线写出的 v1 预测列，直接固定旧字典帧，避免用待测字典重建。
+    Bytes old{
+        0x28,0xb5,0x2f,0xfd,0x21,0x01,0x99,0x3d,0x01,0x00,0x50,0x2d,0x31,0x33,0x78,0x64,
+        0x65,0x63,0x69,0x6d,0x32,0x09,0xfc,0x81,0xf8,0xab,0x58,0xb7,0x0c,0x37,0x8b,0x2a,
+        0xe3,0xb4,0xef,0x4b,0x16,0x5b,0xfb,0xf6,0x92,0x3c,0x20,0x0e,0xe8,0xe5,0x4c,0x35,
+        0x0b,
+    };
+    const auto legacy = with_header(old, {});
+    expect(column(info(legacy)).at("type") == "decimal" && decode(legacy).columns.at("x") == Values{-13, -13},
+           "字典 1 存量块");
+    old[5] = 255;
+    reject([&] { info(with_header(old, {})); });
+
+    const auto t = sample({-6, 9, 2, 0});
+    const auto bytes = encode(t, {"x {return x-x'}"});
+    auto [compact, offset] = detail::header(bytes);
+    const auto named = info(bytes);
+    const auto& d = column(named);
+    const auto& stream = compact.at("streams").at(1);
+    expect(!named.contains("streams") && !column(compact).contains("size") &&
+           stream == Json::array({d.at("size"), d.at("mode"), d.at("bits"), 1, Values{-6}}),
+           "声明与流参数分开存储，info 还原具名字段");
+    const auto raw = compact.dump();
+    expect(raw.size() < named.dump().size(), "紧凑头应小于具名描述");
+    Bytes frame(ZSTD_compressBound(raw.size()));
+    const auto length = ZSTD_compress(frame.data(), frame.size(), raw.data(), raw.size(), 3);
+    expect(!ZSTD_isError(length) && length == offset - 12 &&
+           std::memcmp(bytes.data() + 12, frame.data(), length) == 0, "新写头部应使用无字典 Zstd 3");
+    auto plain = plain_header(named, std::span(bytes).subspan(offset));
+    expect(info(plain) == named && decode(plain).columns == t.columns, "明文 JSON 头部");
+    auto decimal = named;
+    decimal.at("columns").at(1)["type"] = "decimal";
+    plain = plain_header(decimal, std::span(bytes).subspan(offset));
+    expect(info(plain) == decimal && decode(plain).columns == t.columns &&
+           decode(plain).schema.at("x").at("type") == "real", "明文头的存量 decimal 标签");
+
+    compact.at("streams").at(1) = Json::array({d.at("size")});
+    const auto broken = detail::assemble(compact, {Bytes(bytes.begin() + offset, bytes.end())});
+    reject([&] { decode(broken); });
+    expect(decode(broken, {"time"}).columns.at("time") == t.columns.at("time"), "投影仅取无关流的长度");
+    compact.at("streams").erase(1);
+    reject([&] { info(detail::assemble(compact, {})); });
 }
 
 void projection() {
@@ -868,6 +919,7 @@ int main(int argc, char**) {
     mixed_scales();
     prediction_overflow();
     schema_cases();
+    compact_header();
     projection();
     invalid_block();
     predictive();

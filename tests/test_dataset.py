@@ -47,16 +47,18 @@ def test_query_scales_and_empty_schema(tmp_path):
 
     identifier = db.execute("SELECT id FROM __timefile__ WHERE period=1").fetchone()[0]
     volume = tmp_path / "absolute.data"
-    # 将 1.mkp 头部手动改写为存量明文 JSON + decimal 标签后再放入分卷，验证老分卷无缝兼容读取
+    # v1 direct 的单行整数 1 用 ZigZag 编为 2。两列共用相同的字节平面帧，分别乘以各自因数
     mkp_path = tmp_path / "oi/BTCUSDT/1.mkp"
-    raw_bytes = bytearray(mkp_path.read_bytes())
-    hlen = int.from_bytes(raw_bytes[8:12], "little")
-    hjson = raw.info(mkp_path)
-    for col in hjson["columns"]:
-        if col["name"] == "value":
-            col["type"] = "decimal"
+    frame = bytes.fromhex("28 b5 2f fd 20 08 41 00 00 02 00 00 00 00 00 00 00")
+    stream = dict(transform="direct", mode=1, bits=2, raw_size=8, size=len(frame))
+    hjson = dict(version=1, rows=1, time_column="time", first_time=1, last_time=1,
+                 symbol="BTCUSDT", metadata={"symbol": "BTCUSDT"})
+    hjson["columns"] = [
+        dict(name="time", type="timestamp", scale=0, factor=1, **stream),
+        dict(name="value", type="decimal", scale=3, factor=2345, **stream),
+    ]
     new_hbytes = json.dumps(hjson).encode("utf-8")
-    legacy_mkp = bytes(raw_bytes[:8]) + len(new_hbytes).to_bytes(4, "little") + new_hbytes + bytes(raw_bytes[12 + hlen:])
+    legacy_mkp = b"MKP\r\n\x1a\n\0" + len(new_hbytes).to_bytes(4, "little") + new_hbytes + frame * 2
     with sqlite3.connect(volume) as packed:
         packed.execute("CREATE TABLE blob(id INTEGER PRIMARY KEY,bytes BLOB NOT NULL)")
         packed.execute("INSERT INTO blob VALUES(?,?)", (identifier, legacy_mkp))

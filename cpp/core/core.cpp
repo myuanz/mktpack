@@ -17,12 +17,12 @@ int64_t checked(__int128 v) { check(v>=INT64_MIN&&v<=INT64_MAX,"整数溢出"); 
 uint64_t zz(int64_t x) { return (uint64_t(x)<<1)^(x<0?UINT64_MAX:0); }
 int64_t unzz(uint64_t x) { return std::bit_cast<int64_t>((x>>1)^(uint64_t(0)-(x&1))); }
 std::string decimal_as_real(const std::string& type) { return type=="decimal"?"real":type; }
-Bytes compress(const Bytes& input) {
+Bytes compress(const auto& input,int level) {
     struct FreeContext {void operator()(ZSTD_CCtx* context) const {ZSTD_freeCCtx(context);}};
     thread_local std::unique_ptr<ZSTD_CCtx,FreeContext> context(ZSTD_createCCtx());
     check(bool(context),"无法创建压缩上下文");
     Bytes output(ZSTD_compressBound(input.size()));
-    const auto size=ZSTD_compressCCtx(context.get(),output.data(),output.size(),input.data(),input.size(),9);
+    const auto size=ZSTD_compressCCtx(context.get(),output.data(),output.size(),input.data(),input.size(),level);
     check(!ZSTD_isError(size),"压缩失败");
     output.resize(size);
     return output;
@@ -62,8 +62,8 @@ std::pair<Bytes,Json> pack(const U& values,int mode,int preferred) {
             for (int k=0;k<std::min(8,bits-j*8);++k) bit[(8*j+k)*plane+i/8]=transposed>>(8*k);
         }
     }
-    auto bit_frame=mode==1?Bytes{}:compress(bit);
-    auto byte_frame=mode==0?Bytes{}:compress(byte);
+    auto bit_frame=mode==1?Bytes{}:compress(bit,9);
+    auto byte_frame=mode==0?Bytes{}:compress(byte,9);
     const bool use_bit=mode==0 || (mode<0 && (bit_frame.size()<byte_frame.size() ||
                          (bit_frame.size()==byte_frame.size() && preferred==0)));
     Bytes result=use_bit?std::move(bit_frame):std::move(byte_frame);
@@ -71,12 +71,16 @@ std::pair<Bytes,Json> pack(const U& values,int mode,int preferred) {
                     {"raw_size",use_bit?bit.size():byte.size()},{"size",result.size()}}};
 }
 
+size_t stream_size(size_t count,int mode,int bits) {
+    return mode==0 ? ((count+7)/8)*bits : count*8;
+}
+
 const uint64_t* unpack_stream(ByteSpan bytes, size_t offset, const Json& descriptor, size_t rows) {
     const size_t size=descriptor.at("size"),raw_size=descriptor.at("raw_size");
     const int bits=descriptor.at("bits"),mode=descriptor.at("mode");
     check(offset<=bytes.size() && size<=bytes.size()-offset,"载荷截断");
     check(bits>=1 && bits<=64 && (mode==0 || mode==1),"排列参数错误");
-    check(raw_size==(mode==0?((rows+7)/8)*bits:rows*8),"原始长度错误");
+    check(raw_size==stream_size(rows,mode,bits),"原始长度错误");
 
     struct Scratch {
         struct FreeDCtx { void operator()(ZSTD_DCtx* ctx) const { ZSTD_freeDCtx(ctx); } };
@@ -176,16 +180,6 @@ bool is_zstd_frame(ByteSpan region) {
     return region.size()>=4 && region[0]==0x28 && region[1]==0xB5 && region[2]==0x2F && region[3]==0xFD;
 }
 
-const ZSTD_CDict* latest_header_cdict() {
-    struct FreeCDict { void operator()(ZSTD_CDict* d) const { ZSTD_freeCDict(d); } };
-    static const std::unique_ptr<ZSTD_CDict,FreeCDict> dict([] {
-        const auto raw=kHeaderDicts.back();
-        return ZSTD_createCDict(raw.data(),raw.size(),6);
-    }());
-    check(bool(dict),"无法初始化 MKP 头部压缩字典");
-    return dict.get();
-}
-
 const ZSTD_DDict* header_ddict(unsigned dict_id) {
     if (dict_id==0 || dict_id>=kHeaderDicts.size() || kHeaderDicts[dict_id].empty())
         throw std::runtime_error("不支持的 MKP 头部字典 ID："+std::to_string(dict_id)+"，请升级 mktpack");
@@ -201,21 +195,6 @@ const ZSTD_DDict* header_ddict(unsigned dict_id) {
     }();
     check(bool(ddicts[dict_id]),"无法初始化 MKP 头部解压字典");
     return ddicts[dict_id].get();
-}
-
-Bytes compress_header(const std::string& text) {
-    struct FreeCCtx { void operator()(ZSTD_CCtx* c) const { ZSTD_freeCCtx(c); } };
-    thread_local std::unique_ptr<ZSTD_CCtx,FreeCCtx> cctx(ZSTD_createCCtx());
-    check(bool(cctx),"无法创建压缩上下文");
-    Bytes compressed(ZSTD_compressBound(text.size()));
-    const auto size=ZSTD_compress_usingCDict(
-        cctx.get(),compressed.data(),compressed.size(),text.data(),text.size(),latest_header_cdict());
-    check(!ZSTD_isError(size),"头部压缩失败");
-    if (size<text.size()) {
-        compressed.resize(size);
-        return compressed;
-    }
-    return Bytes(text.begin(),text.end());
 }
 
 Json parse_header_region(ByteSpan region) {
@@ -244,11 +223,16 @@ std::pair<Json,size_t> header(ByteSpan bytes) {
     check(description.at("version")==1,"格式版本错误");
     check(!description.contains("column_version") || description.at("column_version")==1 ||
           description.at("column_version")==2,"列描述版本错误");
-    return {description,12+size};
+    if (description.value("column_version",1)==2) {
+        const auto& streams=description.at("streams");
+        check(streams.is_array() && streams.size()==description.at("columns").size(),"列与流数量不一致");
+    }
+    return {std::move(description),12+size};
 }
 Bytes assemble(const Json& header,const std::vector<Bytes>& payload) {
     const std::string text=header.dump();
-    const Bytes encoded_header=compress_header(text);
+    auto encoded_header=compress(text,3);
+    if (encoded_header.size()>=text.size()) encoded_header.assign(text.begin(),text.end());
     Bytes output(magic.begin(),magic.end());
     const uint32_t length=static_cast<uint32_t>(encoded_header.size());
     for (int i=0;i<4;++i) output.push_back(length>>(i*8));
@@ -306,6 +290,7 @@ static std::vector<uint8_t> encode_impl(Input&& input,const Encoding& encoding) 
     std::vector<Bytes> payload;
     header["column_version"]=2;
     encode_columns(std::forward<Input>(input).columns,std::forward<Input>(input).schema,encoding,header,payload);
+    compact_columns(header);
     return assemble(header,payload);
 }
 
@@ -405,7 +390,17 @@ Table decode(const Bytes& bytes) { return decode_selected(bytes,nullptr); }
 Table decode(const Bytes& bytes,const std::vector<std::string>& requested) {
     return decode_selected(bytes,&requested);
 }
-Json info(const std::vector<uint8_t>& bytes) { return header(bytes).first; }
+Json info(const std::vector<uint8_t>& bytes) {
+    auto description=header(bytes).first;
+    if (description.value("column_version",1)==2) {
+        auto& columns=description.at("columns");
+        auto& streams=description.at("streams");
+        const size_t rows=description.at("rows");
+        for (size_t i=0;i<columns.size();++i) expand_column(columns[i],streams[i],rows);
+        description.erase("streams");
+    }
+    return description;
+}
 Json info(const std::filesystem::path& path) {
     std::ifstream input(path,std::ios::binary);
     Bytes bytes(12);
@@ -416,7 +411,7 @@ Json info(const std::filesystem::path& path) {
     bytes.resize(12+size);
     input.read((char*)bytes.data()+12,size);
     check(size_t(input.gcount())==size,"头部截断");
-    return header(bytes).first;
+    return info(bytes);
 }
 
 Table read(const std::filesystem::path& path) { return decode(load(path)); }
