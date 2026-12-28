@@ -128,14 +128,14 @@ mkt --root data/binance describe kline --symbol BTCUSDT
 # 列出指定组在可选时间区间内有记录的合约
 mkt --root data/binance symbols kline --start 2026-01-01 --end 2026-02-01
 
-# 将散文件或已有打包目录按容量重打包为 mkt.sqlite + mkt.data.N（目标目录必须为空）
+# 将散文件或已有打包目录重打包到空目录，大小上限仅约束 mkt.data.N
 mkt --root data/binance package packaged-data --max-file-size 8GiB --groups kline --symbols BTCUSDT --start 2026-01-01 --end 2026-02-01 --jobs 4
 
 # 通过本地发布 zip 或远端 manifest.json 文件增量升级数据集
 mkt --root packaged-data merge 2026.11.27_to_2026.11.28.zip
 mkt --root packaged-data merge https://bucket.example.com/ctp-futures/manifest.json
 
-# 归档热卷（--before 之前的数据封存进末尾冷卷，其余留在 hot.data.1..M；默认沿用 __meta__ 中的分卷上限）
+# 归档热卷（--before 之前的数据封存进冷卷，其余留在不限大小的 hot.data）
 mkt --root packaged-data compact --before 2026-01-01
 
 # 查看单个 .mkp 文件头 JSON

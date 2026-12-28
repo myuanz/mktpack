@@ -226,7 +226,7 @@ NB_MODULE(_native, module) {
         }
         return python_value(result);
     },nb::arg("root"),nb::kw_only(),nb::arg("max_file_size")=nb::none(),nb::arg("before")=nb::none(),
-      "整理打包数据集热卷并封存至末尾冷卷。");
+      "整理热卷并封存到冷卷。max_file_size 仅限制冷卷。");
     module.def("check", [](const fs::path& root) {
         mktpack::Json result;
         {
@@ -255,7 +255,7 @@ NB_MODULE(_native, module) {
     },nb::arg("source"),nb::arg("destination"),nb::kw_only(),
       nb::arg("max_file_size")=mktpack::default_max_file_size,nb::arg("groups")=nb::none(),nb::arg("symbols")=nb::none(),
       nb::arg("start")=nb::none(),nb::arg("end")=nb::none(),nb::arg("jobs")=4,
-      "将数据集打包为 SQLite 分卷。");
+      "将数据集打包为 SQLite 分卷。max_file_size 仅限制 mkt.data.N。");
 #ifdef MKTPACK_WITH_PORT
     module.def("merge_zips", [](const fs::path& target,const std::vector<fs::path>& zip_paths,
                                 std::optional<std::vector<std::string>> groups,

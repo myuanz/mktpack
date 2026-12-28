@@ -59,34 +59,23 @@ void copy_inline_ordinary(Database& src, Database& dst, const GroupSpec& spec) {
     upsert.next();
 }
 
-// 通用分卷写入器：支持直接向未满末尾冷卷追加，或按临时后缀写出后原子替换热卷。
-class VolumeAppender {
+class ColdAppender {
     fs::path root_;
-    std::string prefix_;
-    std::string temp_suffix_;
     uint64_t limit_;
     int64_t next_id_;
-    std::unique_ptr<Database> current_;
-    std::optional<Statement> insert_;
+    std::unique_ptr<WritableVolume> current_;
     std::string current_name_;
     bool appending_existing_ = false;
-    size_t entries_ = 0;
 public:
-    std::vector<std::pair<fs::path, std::string>> created; // (disk_path, final_name)
+    std::vector<fs::path> created;
     bool appended_tail = false;
 
-    VolumeAppender(fs::path root, std::string prefix, uint64_t limit, int64_t start_id,
-                   std::string temp_suffix = "",
-                   std::optional<std::string> existing_tail = std::nullopt)
-        : root_(std::move(root)), prefix_(std::move(prefix)), temp_suffix_(std::move(temp_suffix)),
-          limit_(limit), next_id_(start_id) {
+    ColdAppender(fs::path root, uint64_t limit, int64_t start_id, std::optional<std::string> existing_tail)
+        : root_(std::move(root)), limit_(limit), next_id_(start_id) {
         if (existing_tail && !existing_tail->empty()) {
-            auto vol = std::make_unique<Database>(root_ / fs::path(*existing_tail), SQLITE_OPEN_READWRITE);
+            auto vol = std::make_unique<WritableVolume>(root_ / fs::path(*existing_tail), SQLITE_OPEN_READWRITE, limit_);
             if (sqlite_file_size(*vol) < limit_) {
-                vol->exec("PRAGMA journal_mode=MEMORY;BEGIN IMMEDIATE");
-                Statement cnt(*vol, "SELECT count(*) FROM blob");
-                entries_ = cnt.next() ? static_cast<size_t>(cnt.integer(0)) : 0;
-                insert_.emplace(*vol, "INSERT OR REPLACE INTO blob(id,bytes) VALUES(?,?)");
+                vol->begin_blob_batch();
                 current_ = std::move(vol);
                 current_name_ = std::move(*existing_tail);
                 appending_existing_ = true;
@@ -96,44 +85,28 @@ public:
 
     void close(bool commit = true) {
         if (!current_) return;
-        insert_.reset();
         if (commit) current_->exec("COMMIT");
         else sqlite3_exec(current_->db, "ROLLBACK", nullptr, nullptr, nullptr);
         current_.reset();
         current_name_.clear();
         appending_existing_ = false;
-        entries_ = 0;
     }
 
-    std::string append(int64_t id, std::span<const uint8_t> payload, const std::string& label) {
+    std::string append(std::span<const Blob> batch) {
         for (;;) {
             if (!current_) {
-                current_name_ = prefix_ + std::to_string(next_id_++);
-                const auto disk_path = root_ / (current_name_ + temp_suffix_);
-                if (!temp_suffix_.empty()) {
-                    std::error_code ec;
-                    fs::remove(disk_path, ec);
-                }
-                current_ = std::make_unique<Database>(disk_path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
-                current_->exec("PRAGMA journal_mode=MEMORY;BEGIN;CREATE TABLE blob(id INTEGER PRIMARY KEY,bytes BLOB NOT NULL)");
-                insert_.emplace(*current_, "INSERT INTO blob(id,bytes) VALUES(?,?)");
-                created.emplace_back(disk_path, current_name_);
+                current_name_ = "mkt.data." + std::to_string(next_id_++);
+                const auto disk_path = root_ / current_name_;
+                current_ = std::make_unique<WritableVolume>(disk_path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, limit_);
+                current_->exec("BEGIN");
+                created.push_back(disk_path);
                 appending_existing_ = false;
-                entries_ = 0;
             }
-            current_->exec("SAVEPOINT entry");
-            insert_blob(*insert_, id, payload);
-            const auto size = sqlite_file_size(*current_);
-            if (size <= limit_) {
-                current_->exec("RELEASE entry");
-                ++entries_;
+            if (current_->try_blobs(batch)) {
                 if (appending_existing_) appended_tail = true;
                 return current_name_;
             }
-            current_->exec("ROLLBACK TO entry;RELEASE entry");
-            if (!entries_)
-                throw std::runtime_error(label + "需要至少 " + std::to_string(size) +
-                                         " 字节分卷，超过分卷上限 " + std::to_string(limit_));
+            if (batch.size() > 1) return {};
             close(true);
         }
     }
@@ -287,8 +260,8 @@ Json merge_dataset(const fs::path& target, const fs::path& source, const MergeOp
                 const bool existed = exists_stmt.next();
                 sqlite3_reset(exists_stmt.statement);
 
-                const auto bytes = read_src_payload(src_id, group, symbol, period, vol_path);
-                store.write_blob(gid, group, sid, symbol, period, first_time, last_time, rows, bytes);
+                store.write_blob(gid, group, sid, symbol, period, first_time, last_time, rows,
+                                 read_src_payload(src_id, group, symbol, period, vol_path));
                 ++merged_files;
                 if (existed) ++updated_files;
                 else ++inserted_files;
@@ -305,6 +278,7 @@ Json merge_dataset(const fs::path& target, const fs::path& source, const MergeOp
         throw;
     }
 
+    if (store.needs_prune()) prune_hot_volumes(dst);
     return {
         {"files", merged_files},
         {"inserted", inserted_files},
@@ -422,47 +396,47 @@ Json compact(const fs::path& root, const CompactOptions& options) {
         return read_blob(q, item.id, item.group_name + "/" + item.symbol_name + "/" + std::to_string(item.period) + ".mkp");
     };
 
-    VolumeAppender cold_writer(db.root, "mkt.data.", limit, max_data_num + 1, "",
-                               cold_items.empty() ? std::nullopt : tail_cold_path);
-    VolumeAppender hot_writer(db.root, "hot.data.", limit, 1, ".compact.tmp");
-    std::vector<std::pair<int64_t, std::string>> cold_assignments, hot_assignments;
+    ColdAppender cold_writer(db.root, limit, max_data_num + 1, cold_items.empty() ? std::nullopt : tail_cold_path);
+    const auto hot_tmp = db.root / "hot.data.compact.tmp";
+    std::vector<std::pair<int64_t, std::string>> cold_assignments;
     cold_assignments.reserve(cold_items.size());
-    hot_assignments.reserve(hot_items.size());
 
     try {
-        for (size_t i = 0; i < cold_items.size(); ++i) {
-            const auto& item = *cold_items[i];
-            const auto label = item.group_name + "/" + item.symbol_name + "/" + std::to_string(item.period) + ".mkp";
-            const auto bytes = read_item(item);
-            const auto vpath = cold_writer.append(item.id, bytes, label);
-            cold_assignments.emplace_back(item.id, vpath);
-            if (options.progress)
-                options.progress("归档 " + label + " → " + vpath +
-                                 " (" + std::to_string(i + 1) + "/" + std::to_string(cold_items.size()) + ")");
+        BlobBatch<> pending;
+        auto publish = [&](std::span<const Blob> batch) {
+            const auto vpath = cold_writer.append(batch);
+            if (vpath.empty()) return false;
+            for (const auto& item : batch) {
+                cold_assignments.emplace_back(item.id, vpath);
+                if (options.progress)
+                    options.progress("归档 " + item.label + " → " + vpath +
+                                     " (" + std::to_string(cold_assignments.size()) + "/" + std::to_string(cold_items.size()) + ")");
+            }
+            return true;
+        };
+        for (const auto* item : cold_items) {
+            auto label = item->group_name + "/" + item->symbol_name + "/" + std::to_string(item->period) + ".mkp";
+            pending.push({item->id, std::move(label), read_item(*item)}, publish);
         }
+        pending.flush(publish);
         cold_writer.close(true);
 
-        for (const auto* item : hot_items) {
-            const auto label = item->group_name + "/" + item->symbol_name + "/" + std::to_string(item->period) + ".mkp";
-            const auto bytes = read_item(*item);
-            const auto vpath = hot_writer.append(item->id, bytes, label);
-            hot_assignments.emplace_back(item->id, vpath);
+        if (!hot_items.empty()) {
+            fs::remove(hot_tmp);
+            Database hot(hot_tmp, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+            hot.exec("PRAGMA journal_mode=MEMORY;BEGIN;CREATE TABLE blob(id INTEGER PRIMARY KEY,bytes BLOB NOT NULL)");
+            Statement insert(hot, "INSERT INTO blob(id,bytes) VALUES(?,?)");
+            for (const auto* item : hot_items) insert_blob(insert, item->id, read_item(*item));
+            hot.exec("COMMIT");
         }
-        hot_writer.close(true);
 
         // 先释放所有源热卷只读句柄，确保 Windows 可替换/删除旧热卷文件。
         source_volumes.clear();
-
-        std::set<std::string> new_hot_names;
-        for (const auto& [tmp, name] : hot_writer.created) new_hot_names.insert(name);
 
         db.exec("BEGIN IMMEDIATE");
         try {
             std::map<std::string, int64_t> vol_ids;
             for (const auto& [id, vpath] : cold_assignments) {
-                if (!vol_ids.contains(vpath)) vol_ids[vpath] = ensure_volume(db, vpath);
-            }
-            for (const auto& [id, vpath] : hot_assignments) {
                 if (!vol_ids.contains(vpath)) vol_ids[vpath] = ensure_volume(db, vpath);
             }
             Statement update(db, "UPDATE __timefile__ SET volume_id=? WHERE id=?");
@@ -472,15 +446,17 @@ Json compact(const fs::path& root, const CompactOptions& options) {
                 update.next();
                 sqlite3_reset(update.statement);
             }
-            for (const auto& [id, vpath] : hot_assignments) {
-                update.integer(1, vol_ids.at(vpath));
-                update.integer(2, id);
-                update.next();
-                sqlite3_reset(update.statement);
+            if (!hot_items.empty()) {
+                update.integer(1, ensure_volume(db, hot_volume_name));
+                for (const auto* item : hot_items) {
+                    update.integer(2, item->id);
+                    update.next();
+                    sqlite3_reset(update.statement);
+                }
             }
             Statement del_vol(db, "DELETE FROM __volumes__ WHERE id=?");
             for (const auto& [vid, vpath] : hot_volumes) {
-                if (new_hot_names.contains(vpath)) continue;
+                if (!hot_items.empty() && vpath == hot_volume_name) continue;
                 del_vol.integer(1, vid);
                 del_vol.next();
                 sqlite3_reset(del_vol.statement);
@@ -492,23 +468,18 @@ Json compact(const fs::path& root, const CompactOptions& options) {
         }
     } catch (...) {
         cold_writer.close(false);
-        hot_writer.close(false);
         source_volumes.clear();
         std::error_code ec;
-        for (const auto& [disk_path, name] : hot_writer.created) fs::remove(disk_path, ec);
-        for (const auto& [disk_path, name] : cold_writer.created) fs::remove(disk_path, ec);
+        if (!hot_items.empty()) fs::remove(hot_tmp, ec);
+        for (const auto& path : cold_writer.created) fs::remove(path, ec);
         throw;
     }
 
     // 事务已提交，原子替换新热卷并清理已弃用的旧热卷与松散文件。
     std::error_code ec;
-    std::set<std::string> new_hot_names;
-    for (const auto& [tmp, name] : hot_writer.created) {
-        new_hot_names.insert(name);
-        replace_file(tmp, db.root / name);
-    }
+    if (!hot_items.empty()) replace_file(hot_tmp, db.root / hot_volume_name);
     for (const auto& [vid, vpath] : hot_volumes) {
-        if (!new_hot_names.contains(vpath)) fs::remove(db.root / fs::path(vpath), ec);
+        if (hot_items.empty() || vpath != hot_volume_name) fs::remove(db.root / fs::path(vpath), ec);
     }
     for (const auto& path : loose_to_remove) {
         fs::remove(path, ec);
@@ -518,7 +489,7 @@ Json compact(const fs::path& root, const CompactOptions& options) {
         {"cold_files", cold_items.size()},
         {"hot_files", hot_items.size()},
         {"created_volumes", cold_writer.created.size()},
-        {"hot_volumes", hot_writer.created.size()},
+        {"hot_volumes", hot_items.empty() ? 0 : 1},
         {"appended_tail", cold_writer.appended_tail}
     };
 }

@@ -295,18 +295,17 @@ void consolidate(DB& db, const Options& options, const std::string& group, const
     const auto group_key=storage::group_id(db,group), symbol_key=storage::symbol_id(db,symbol);
     const auto entries=db.store.list(group_key,symbol_key);
     if (entries.empty()) return;
-    const auto today=floor<days>(system_clock::now());
+    const year_month_day today{floor<days>(system_clock::now())};
+    const int current_year=int(today.year());
+    const int current_month=current_year*100+unsigned(today.month());
     std::map<int,std::vector<storage::TimefileEntry>> buckets;
     for (const auto& entry:entries) {
-        const auto stem=std::to_string(entry.period);
-        if (stem.size()<4) continue;
-        const int year=std::stoi(stem.substr(0,4));
-        if (sys_days{std::chrono::year{year+1}/1/1}<=today) {
-            buckets[year].push_back(entry);
-        } else if (stem.size()==8) {
-            const auto month=year_month_day{floor<days>(sys_time<milliseconds>{milliseconds{timestamp(stem.substr(0,6)+"01")}})};
-            if (sys_days{month+months{1}}<=today) buckets[std::stoi(stem.substr(0,6))].push_back(entry);
-        }
+        const bool daily=entry.period>=10'000'000;
+        const int month=daily?entry.period/100:entry.period;
+        const int year=month>=100'000?month/100:month;
+        // 打包库跨年只封卷，保留可独立读取的月块。
+        if (!db.store.packed() && year<current_year) buckets[year].push_back(entry);
+        else if (daily && month<current_month) buckets[month].push_back(entry);
     }
     for (auto& [target_period,items]:buckets) {
         if (items.size()==1 && items.front().period==target_period) continue;
@@ -317,12 +316,12 @@ void consolidate(DB& db, const Options& options, const std::string& group, const
         auto table=merge(tables);
         if (table.columns.contains("taker_buy_volume")) set_taker_encoding(table.schema,options.lossy_taker);
         const auto& time=table.columns.at("time");
-        const auto bytes=encode(table);
+        auto bytes=encode(table);
         std::vector<fs::path> deferred_unlink;
         db.exec("BEGIN IMMEDIATE");
         update_group_schema(db,group,bytes);
         const auto target=db.store.write_blob(group_key,group,symbol_key,symbol,target_period,
-                                              time.front(),time.back(),static_cast<int64_t>(time.size()),bytes);
+                                              time.front(),time.back(),static_cast<int64_t>(time.size()),std::move(bytes));
         for (const auto& item:items) {
             if (item.id==target) continue;
             db.remap_file(item.id,target);
@@ -378,12 +377,12 @@ void store_source(DB& db, const Options& options, const std::string& group,
     auto combined=merge(tables);
     if (combined.columns.contains("taker_buy_volume")) set_taker_encoding(combined.schema,options.lossy_taker);
     const auto& time=combined.columns.at("time");
-    const auto bytes=encode(combined);
+    auto bytes=encode(combined);
     std::vector<fs::path> deferred_unlink;
     db.exec("BEGIN IMMEDIATE");
     update_group_schema(db,group,bytes);
     const auto target=db.store.write_blob(group_key,group,symbol_key,symbol,target_period,
-                                          time.front(),time.back(),static_cast<int64_t>(time.size()),bytes);
+                                          time.front(),time.back(),static_cast<int64_t>(time.size()),std::move(bytes));
     for (const auto& entry:replaced) {
         if (entry.id==target) continue;
         db.remap_file(entry.id,target);
@@ -549,8 +548,7 @@ std::vector<std::string> discover_symbols(const Options& options) {
     return {symbols.begin(),symbols.end()};
 }
 
-void one(const Options& options,const std::string& group,const std::string& symbol,size_t slot) {
-    DB db(options.root/"mkt.sqlite");
+void one(DB& db,const Options& options,const std::string& group,const std::string& symbol,size_t slot) {
     Progress state{slot,group,symbol,"发现","",0,0};
     const Reporter report=[&](const auto& stage,const auto& detail) {
         state.stage=stage;state.detail=detail;
@@ -609,9 +607,10 @@ int64_t timestamp(std::string text) {
 
 void download(const Options& options) {
     fs::create_directories(options.root);
+    bool is_packed;
     {
         DB db(options.root/"mkt.sqlite");
-        const bool is_packed=db.store.packed();
+        is_packed=db.store.packed();
         if (is_packed) {
             if (std::find(options.groups.begin(),options.groups.end(),"funding_rate_settlement")!=options.groups.end()) {
                 // TODO: 支持向打包数据集写入 SQLite 时序组 funding_rate_settlement
@@ -646,6 +645,7 @@ void download(const Options& options) {
     }
     if(options.progress) options.progress({0,"","","总进度","",0,jobs.size()});
     std::atomic<size_t> next{0},finished{0};
+    std::atomic<bool> prune{false};
     std::mutex mutex;
     std::vector<std::string> errors;
     std::vector<std::thread> threads;
@@ -655,7 +655,9 @@ void download(const Options& options) {
                 const auto j=next++;
                 if (j>=jobs.size()) break;
                 try {
-                    one(options,jobs[j].first,jobs[j].second,slot);
+                    DB db(options.root/"mkt.sqlite");
+                    one(db,options,jobs[j].first,jobs[j].second,slot);
+                    if (db.store.needs_prune()) prune=true;
                 } catch (const std::exception& error) {
                     if(options.progress) options.progress({slot,jobs[j].first,jobs[j].second,"错误",error.what()});
                     std::lock_guard lock(mutex);
@@ -667,6 +669,10 @@ void download(const Options& options) {
         });
     }
     for (auto& thread:threads) thread.join();
+    if (is_packed && (prune || !errors.empty())) {
+        storage::Database index(options.root,SQLITE_OPEN_READWRITE);
+        storage::prune_hot_volumes(index);
+    }
     if (std::find(options.groups.begin(),options.groups.end(),"exchangeinfo")!=options.groups.end()) {
         if(options.progress) options.progress({0,"exchangeinfo","","下载","交易所信息"});
         const auto text=http_get("https://fapi.binance.com/fapi/v1/exchangeInfo");

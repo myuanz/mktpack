@@ -19,6 +19,22 @@ uint64_t sqlite_file_size(Database& db) {
     return uint64_t(pages.integer(0)) * uint64_t(size.integer(0));
 }
 
+WritableVolume::WritableVolume(const fs::path& path, int flags, std::optional<uint64_t> limit)
+    : Database(path, flags), limit_(limit) {
+    exec("PRAGMA journal_mode=MEMORY");
+}
+
+void WritableVolume::begin_blob_batch() {
+    if (!insert_) {
+        exec("CREATE TABLE IF NOT EXISTS blob(id INTEGER PRIMARY KEY,bytes BLOB NOT NULL)");
+        insert_.emplace(*this, "INSERT OR REPLACE INTO blob(id,bytes) VALUES(?,?)");
+    }
+    exec("BEGIN IMMEDIATE");
+    if (!limit_) return;
+    Statement any(*this, "SELECT 1 FROM blob LIMIT 1");
+    has_entries_ = any.next();
+}
+
 void copy_sqlite_file(Database& source, Database& destination) {
     destination.exec("PRAGMA journal_mode=MEMORY");
     auto* backup = sqlite3_backup_init(destination.db, "main", source.db, "main");
@@ -149,13 +165,40 @@ int64_t parse_volume_number(std::string_view path, std::string_view prefix) {
 }
 
 bool is_hot_volume(std::string_view path) {
-    return path == "hot.data" || parse_volume_number(path, "hot.data.") > 0;
+    return path == hot_volume_name || parse_volume_number(path, "hot.data.") > 0;
+}
+
+// 等索引提交后再回收。跨卷覆盖会复用 id，因此要同时匹配卷号。
+void prune_hot_volumes(Database& db) {
+    std::vector<std::pair<int64_t,std::string>> volumes;
+    {
+        Statement q(db, "SELECT id,path FROM __volumes__");
+        while (q.next()) {
+            auto path = q.text(1);
+            if (!is_hot_volume(path)) continue;
+            volumes.emplace_back(q.integer(0), std::move(path));
+        }
+    }
+    for (const auto& [id,path] : volumes) {
+        {
+            Statement attach(db, "ATTACH DATABASE ? AS hot");
+            attach.text(1, utf8_string(db.root / path));
+            attach.next();
+            // 写入方先提交载荷，再提交索引。回收时也先取得索引的写锁。
+            db.exec("BEGIN IMMEDIATE");
+            Statement clean(db, "DELETE FROM hot.blob WHERE NOT EXISTS ("
+                                "SELECT 1 FROM main.__timefile__ f WHERE f.id=blob.id AND f.volume_id=?)");
+            clean.integer(1, id);
+            clean.next();
+        }
+        db.exec("COMMIT;DETACH DATABASE hot");
+    }
 }
 
 PayloadStore::PayloadStore(Database& database, uint64_t max_file_size_override)
     : db_(database), packed_(is_packed(database)) {
-    max_file_size_ = max_file_size_override ? max_file_size_override : meta_max_file_size(db_);
-    if (meta_get(db_, "port").value_or("") == "binance") write_prefix_ = "hot.data.";
+    if (meta_get(db_, "port").value_or("") != "binance")
+        volume_limit_ = max_file_size_override ? max_file_size_override : meta_max_file_size(db_);
 }
 
 PayloadStore::~PayloadStore() {
@@ -165,43 +208,34 @@ PayloadStore::~PayloadStore() {
     } catch (...) {}
 }
 
-void PayloadStore::open_hot_volume(int64_t num, bool create_new) {
+void PayloadStore::open_hot_volume(int64_t num) {
     close_hot_volume(true);
     active_hot_num_ = num;
-    active_hot_path_ = write_prefix_ + std::to_string(num);
+    active_hot_path_ = volume_limit_ ? "mkt.data." + std::to_string(num) : hot_volume_name;
     active_hot_vol_id_ = ensure_volume(db_, active_hot_path_);
     readonly_volumes_.erase(active_hot_path_);
 
-    hot_db_ = std::make_unique<Database>(db_.root / active_hot_path_,
-                                         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
-    hot_db_->exec("PRAGMA journal_mode=MEMORY;CREATE TABLE IF NOT EXISTS blob(id INTEGER PRIMARY KEY,bytes BLOB NOT NULL)");
-    if (create_new) {
-        hot_entries_ = 0;
-    } else {
-        Statement cnt(*hot_db_, "SELECT count(*) FROM blob");
-        hot_entries_ = cnt.next() ? static_cast<size_t>(cnt.integer(0)) : 0;
-    }
-    hot_insert_.emplace(*hot_db_, "INSERT OR REPLACE INTO blob(id,bytes) VALUES(?,?)");
+    hot_db_ = std::make_unique<WritableVolume>(db_.root / active_hot_path_,
+                                               SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, volume_limit_);
     if (hot_batch_mode_) {
-        hot_db_->exec("BEGIN IMMEDIATE");
+        hot_db_->begin_blob_batch();
         hot_in_txn_ = true;
     }
 }
 
 void PayloadStore::ensure_hot_open() {
     if (hot_db_) return;
+    if (!volume_limit_) return open_hot_volume(0);
     int64_t max_num = 0;
     Statement q(db_, "SELECT path FROM __volumes__");
     while (q.next()) {
-        max_num = std::max(max_num, parse_volume_number(q.text(0), write_prefix_));
+        max_num = std::max(max_num, parse_volume_number(q.text(0), "mkt.data."));
     }
-    if (max_num == 0) open_hot_volume(1, true);
-    else open_hot_volume(max_num, false);
+    open_hot_volume(max_num ? max_num : 1);
 }
 
 void PayloadStore::close_hot_volume(bool commit) {
     if (!hot_db_) return;
-    hot_insert_.reset();
     if (hot_in_txn_) {
         if (commit) hot_db_->exec("COMMIT");
         else sqlite3_exec(hot_db_->db, "ROLLBACK", nullptr, nullptr, nullptr);
@@ -214,13 +248,14 @@ void PayloadStore::begin_hot_batch() {
     if (!packed_) return;
     hot_batch_mode_ = true;
     if (hot_db_ && !hot_in_txn_) {
-        hot_db_->exec("BEGIN IMMEDIATE");
+        hot_db_->begin_blob_batch();
         hot_in_txn_ = true;
     }
 }
 
 void PayloadStore::commit_hot_batch() {
     if (!packed_) return;
+    pending_.flush([&](auto items) { return write_batch(items); });
     if (hot_db_ && hot_in_txn_) {
         hot_db_->exec("COMMIT");
         hot_in_txn_ = false;
@@ -230,6 +265,7 @@ void PayloadStore::commit_hot_batch() {
 
 void PayloadStore::rollback_hot_batch() {
     if (!packed_) return;
+    pending_ = {};
     if (hot_db_ && hot_in_txn_) {
         sqlite3_exec(hot_db_->db, "ROLLBACK", nullptr, nullptr, nullptr);
         hot_in_txn_ = false;
@@ -301,44 +337,33 @@ std::vector<uint8_t> PayloadStore::read(const TimefileEntry& entry,
     return read_blob(q, entry.id, label);
 }
 
-int64_t PayloadStore::write_to_hot(int64_t id, std::span<const uint8_t> bytes, const std::string& label) {
+bool PayloadStore::write_batch(std::span<const PendingBlob> batch) {
+    ensure_hot_open();
     for (;;) {
-        ensure_hot_open();
-        const bool local_txn = !hot_in_txn_;
-        if (local_txn) {
-            hot_db_->exec("BEGIN IMMEDIATE");
+        if (!hot_in_txn_) {
+            hot_db_->begin_blob_batch();
             hot_in_txn_ = true;
         }
-        hot_db_->exec("SAVEPOINT entry");
-        insert_blob(*hot_insert_, id, bytes);
-        const auto size = sqlite_file_size(*hot_db_);
-        if (size <= max_file_size_) {
-            hot_db_->exec("RELEASE entry");
-            ++hot_entries_;
-            if (local_txn) {
-                const int64_t vol_id = active_hot_vol_id_;
-                close_hot_volume(true);
-                return vol_id;
-            }
-            return active_hot_vol_id_;
-        }
-        hot_db_->exec("ROLLBACK TO entry;RELEASE entry");
-        if (!hot_entries_) {
-            if (local_txn) {
-                hot_db_->exec("ROLLBACK");
-                hot_in_txn_ = false;
-            }
-            throw std::runtime_error(label + "需要至少 " + std::to_string(size) +
-                                     " 字节热卷，超过分卷上限 " + std::to_string(max_file_size_));
-        }
-        open_hot_volume(active_hot_num_ + 1, true);
+        if (hot_db_->try_blobs(batch)) break;
+        if (batch.size() > 1) return false;
+        open_hot_volume(active_hot_num_ + 1);
     }
+    Statement update(db_, "UPDATE __timefile__ SET volume_id=? WHERE id=?");
+    for (const auto& item : batch) {
+        if (item.previous && item.previous != active_hot_vol_id_) needs_prune_ = true;
+        update.integer(1, active_hot_vol_id_);
+        update.integer(2, item.id);
+        update.next();
+        sqlite3_reset(update.statement);
+    }
+    if (!hot_batch_mode_) close_hot_volume(true);
+    return true;
 }
 
 int64_t PayloadStore::write_blob(int64_t group_id, const std::string& group,
                                  int64_t symbol_id, const std::string& symbol,
                                  int period, int64_t first_time, int64_t last_time, int64_t rows,
-                                 std::span<const uint8_t> bytes) {
+                                 std::vector<uint8_t> bytes) {
     if (!packed_) {
         const auto target = loose_path(group, symbol, period);
         fs::create_directories(target.parent_path());
@@ -367,12 +392,12 @@ int64_t PayloadStore::write_blob(int64_t group_id, const std::string& group,
         return upsert.integer(0);
     }
 
-    // 先在 __timefile__ 中获取或分配稳定 id，再按 max_file_size 写入当前热卷并回填 volume_id。
+    // 先分配稳定 id，批次确定落在哪一卷后再回填 volume_id。
     Statement upsert(db_, "INSERT INTO __timefile__(group_id,symbol_id,period,first_time,last_time,rows,volume_id) "
                           "VALUES(?,?,?,?,?,?,NULL) "
                           "ON CONFLICT(group_id,symbol_id,period) DO UPDATE "
                           "SET first_time=excluded.first_time,last_time=excluded.last_time,"
-                          "rows=excluded.rows RETURNING id");
+                          "rows=excluded.rows RETURNING id,volume_id");
     upsert.integer(1, group_id);
     upsert.integer(2, symbol_id);
     upsert.integer(3, period);
@@ -382,13 +407,12 @@ int64_t PayloadStore::write_blob(int64_t group_id, const std::string& group,
     upsert.next();
     const int64_t id = upsert.integer(0);
 
-    const auto label = group + "/" + symbol + "/" + std::to_string(period) + ".mkp";
-    const int64_t vol_id = write_to_hot(id, bytes, label);
-
-    Statement set_vol(db_, "UPDATE __timefile__ SET volume_id=? WHERE id=?");
-    set_vol.integer(1, vol_id);
-    set_vol.integer(2, id);
-    set_vol.next();
+    auto label = group + "/" + symbol + "/" + std::to_string(period) + ".mkp";
+    PendingBlob item{{id, std::move(label), std::move(bytes)}, upsert.integer(1)};
+    if (hot_batch_mode_ && volume_limit_)
+        pending_.push(std::move(item), [&](auto items) { return write_batch(items); });
+    else
+        write_batch({&item, 1});
     return id;
 }
 
@@ -397,19 +421,15 @@ void PayloadStore::erase(const TimefileEntry& entry, const std::string& group, c
     Statement remove(db_, "DELETE FROM __timefile__ WHERE id=?");
     remove.integer(1, entry.id);
     remove.next();
-    if (!entry.volume_id || entry.volume_path.empty()) {
-        const auto path = loose_path(group, symbol, entry.period);
-        if (deferred_unlink) deferred_unlink->push_back(path);
-        else {
-            std::error_code ec;
-            fs::remove(path, ec);
-        }
+    if (entry.volume_id && !entry.volume_path.empty()) {
+        if (is_hot_volume(entry.volume_path)) needs_prune_ = true;
         return;
     }
-    if (hot_db_ && entry.volume_path == active_hot_path_) {
-        Statement del(*hot_db_, "DELETE FROM blob WHERE id=?");
-        del.integer(1, entry.id);
-        del.next();
+    const auto path = loose_path(group, symbol, entry.period);
+    if (deferred_unlink) deferred_unlink->push_back(path);
+    else {
+        std::error_code ec;
+        fs::remove(path, ec);
     }
 }
 

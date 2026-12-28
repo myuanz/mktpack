@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
     std::string destination, maximum="8GiB", package_start, package_end;
     mktpack::PackageOptions package_options;
     packing->add_option("destination",destination)->required();
-    packing->add_option("--max-file-size",maximum,"每个分卷的实际文件大小上限");
+    packing->add_option("--max-file-size",maximum,"每个 mkt.data.N 的大小上限，热卷 hot.data 不限大小");
     packing->add_option("--jobs",package_options.jobs,"并行裁剪重编码的任务数（默认 4）")->check(CLI::PositiveNumber);
     packing->add_option("--groups",package_options.groups)->expected(-1);
     packing->add_option("--symbols",package_options.symbols)->expected(-1);
@@ -127,8 +127,8 @@ int main(int argc, char** argv) {
     auto compacting=app.add_subcommand("compact","归档热卷并优先封存至末尾冷卷");
     std::string compact_maximum, compact_before;
     mktpack::CompactOptions compact_options;
-    compacting->add_option("--max-file-size",compact_maximum,"每个分卷的实际文件大小上限（默认沿用 __meta__ 记录）");
-    compacting->add_option("--before",compact_before,"仅归档末时间早于该时间（UTC）的记录，其余保留在 hot.data.*");
+    compacting->add_option("--max-file-size",compact_maximum,"冷卷大小上限（默认沿用 __meta__ 记录）");
+    compacting->add_option("--before",compact_before,"仅归档末时间早于该时间（UTC）的记录，其余保留在 hot.data");
     auto skill=app.add_subcommand("skill","输出或安装 MktPack Agent Skill");
     std::string skill_install;
     skill->add_option("--install",skill_install,"安装 SKILL.md 到指定目录或文件路径");

@@ -131,55 +131,40 @@ public:
 
 class Volumes {
     fs::path root;
-    std::string prefix;
-    uint64_t limit;
-    std::unique_ptr<Database> current;
-    std::optional<Statement> blob_insert;
-    size_t entries=0;
+    std::optional<uint64_t> limit;
+    std::unique_ptr<WritableVolume> current;
 public:
     size_t count=0;
     uint64_t bytes=0;
-    Volumes(fs::path directory,uint64_t maximum,std::string name_prefix="mkt.data.")
-        :root(std::move(directory)),prefix(std::move(name_prefix)),limit(maximum) {}
-    std::string path(int64_t id) const { return prefix+std::to_string(id); }
+    Volumes(fs::path directory,std::optional<uint64_t> maximum)
+        :root(std::move(directory)),limit(maximum) {}
+    std::string path(int64_t id) const { return limit?"mkt.data."+std::to_string(id):hot_volume_name; }
     void close() {
         if (!current) return;
-        blob_insert.reset();
         current->exec("COMMIT");
         bytes+=sqlite_file_size(*current);
         current.reset();
     }
+    void open() {
+        if (current) return;
+        ++count;
+        current=std::make_unique<WritableVolume>(root/path(count),SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE,limit);
+        current->exec("BEGIN");
+    }
     int64_t append_entry(const std::string& label,const std::function<void(Database&)>& write) {
         for (;;) {
-            if (!current) {
-                ++count;
-                current=std::make_unique<Database>(root/path(count),SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE);
-                current->exec("PRAGMA journal_mode=MEMORY;BEGIN");
-                entries=0;
-            }
-            current->exec("SAVEPOINT entry");
-            write(*current);
-            const auto size=sqlite_file_size(*current);
-            if (size<=limit) {
-                current->exec("RELEASE entry");
-                ++entries;
-                return count;
-            }
-            current->exec("ROLLBACK TO entry;RELEASE entry");
-            if (!entries)
-                throw std::runtime_error(label+"需要至少 "+std::to_string(size)+
-                                         " 字节分卷，超过 --max-file-size="+std::to_string(limit));
+            open();
+            if (current->try_append(label,1,[&]{write(*current);})) return count;
             close();
         }
     }
-    int64_t append(int64_t id,const std::vector<uint8_t>& payload,const std::string& label) {
-        return append_entry(label,[&](Database& db) {
-            if(!blob_insert) {
-                db.exec("CREATE TABLE blob(id INTEGER PRIMARY KEY,bytes BLOB NOT NULL)");
-                blob_insert.emplace(db,"INSERT INTO blob(id,bytes) VALUES(?,?)");
-            }
-            insert_blob(*blob_insert,id,payload);
-        });
+    bool append(auto batch) {
+        for (;;) {
+            open();
+            if(current->try_blobs(batch)) return true;
+            if(batch.size()>1) return false;
+            close();
+        }
     }
 };
 
@@ -199,24 +184,43 @@ void report_mkp(const PackageOptions& options,const std::string& path,const Volu
         " → "+volumes.path(volume)+" ("+std::to_string(done)+"/"+std::to_string(total)+")");
 }
 
-void relocate_volume(Database& output,int64_t volume,std::span<const int64_t> ids) {
-    constexpr size_t batch=500;
-    while(!ids.empty()) {
-        const auto chunk=ids.first(std::min(batch,ids.size()));
-        std::string sql="UPDATE __timefile__ SET volume_id=? WHERE id IN (?";
-        for(size_t i=1;i<chunk.size();++i)sql+=",?";
-        Statement update(output,sql+")");
-        update.integer(1,volume);
-        for(size_t i=0;i<chunk.size();++i)update.integer(int(i+2),chunk[i]);
-        update.next();
-        ids=ids.subspan(chunk.size());
+template<class T>
+class PackageBatch {
+    BlobBatch<T> pending;
+    Volumes* target=nullptr;
+public:
+    bool write(std::span<const T> batch,auto&& publish) {
+        if(!target->append(batch)) return false;
+        publish(*target,batch);
+        return true;
     }
-}
+    void flush(auto&& publish) {
+        pending.flush([&](auto batch){return write(batch,publish);});
+    }
+    void push(Volumes& volumes,T item,auto&& publish) {
+        if(target!=&volumes) flush(publish);
+        target=&volumes;
+        pending.push(std::move(item),[&](auto batch){return write(batch,publish);});
+    }
+};
 
 MkpStats relocate_mkp(Database& output,Volumes& volumes,Volumes& hot_volumes,int64_t hot_from,
                       PackagePayloads& payloads,const PackageFiles& plan,const PackageOptions& options) {
     MkpStats stats;
-    std::map<int64_t,std::vector<int64_t>> by_volume;
+    PackageBatch<Blob> pending;
+    auto publish=[&](Volumes& target,std::span<const Blob> batch) {
+        const auto volume=register_volume(output,target,target.count);
+        std::string sql="UPDATE __timefile__ SET volume_id=? WHERE id IN (?";
+        for(size_t i=1;i<batch.size();++i) sql+=",?";
+        Statement update(output,sql+")");
+        update.integer(1,volume);
+        for(size_t i=0;i<batch.size();++i) update.integer(int(i+2),batch[i].id);
+        update.next();
+        for(const auto& item:batch) {
+            ++stats.copied;
+            report_mkp(options,item.label,target,target.count,true,stats.files(),plan.entries.size());
+        }
+    };
     for(const auto& file:plan.entries) {
         auto bytes=payloads.take();
         if(bytes.empty()) {
@@ -224,16 +228,11 @@ MkpStats relocate_mkp(Database& output,Volumes& volumes,Volumes& hot_volumes,int
             remove.integer(1,file.id);remove.next();
             continue;
         }
-        const auto path=plan.path(file);
         auto& target=file.last>=hot_from?hot_volumes:volumes;
-        const auto local_id=target.append(file.id,bytes,path);
-        const auto volume=register_volume(output,target,local_id);
-        by_volume[volume].push_back(file.id);
+        pending.push(target,{file.id,plan.path(file),std::move(bytes)},publish);
         stats.rows+=file.rows;
-        ++stats.copied;
-        report_mkp(options,path,target,local_id,true,stats.files(),plan.entries.size());
     }
-    for(const auto& [volume,ids]:by_volume) relocate_volume(output,volume,ids);
+    pending.flush(publish);
     return stats;
 }
 
@@ -244,6 +243,26 @@ MkpStats pack_selected_mkp(Database& input,Database& output,Volumes& volumes,Vol
     struct GroupSchema {Json original,output;};
     std::map<int64_t,GroupSchema> schemas;
     Statement insert(output,"INSERT INTO __timefile__(id,group_id,symbol_id,period,first_time,last_time,rows,volume_id) VALUES(?,?,?,?,?,?,?,?)");
+    struct Selected : Blob {
+        const File* file;
+        int64_t first,last,rows;
+        bool copy;
+    };
+    PackageBatch<Selected> batch;
+    auto publish=[&](Volumes& target,std::span<const Selected> items) {
+        const auto volume=register_volume(output,target,target.count);
+        for(const auto& item:items) {
+            const auto& file=*item.file;
+            insert.integer(1,file.id);insert.integer(2,file.group);insert.integer(3,file.symbol);
+            insert.integer(4,file.period);insert.integer(5,item.first);insert.integer(6,item.last);
+            insert.integer(7,item.rows);insert.integer(8,volume);insert.next();
+            sqlite3_reset(insert.statement);
+            stats.rows+=item.rows;
+            if(item.copy)++stats.copied;
+            else ++stats.reencoded;
+            report_mkp(options,item.label,target,target.count,item.copy,stats.files(),files.size());
+        }
+    };
     struct Pending {
         size_t index;
         bool copy;
@@ -275,15 +294,10 @@ MkpStats pack_selected_mkp(Database& input,Database& output,Volumes& volumes,Vol
         auto bytes=item.copy?std::move(item.bytes):item.work.get();
         if(bytes.empty()) continue;
         const auto header=info(bytes);
-        const auto path=plan.path(file);
         const int64_t last_time=header.at("last_time");
         auto& target=last_time>=hot_from?hot_volumes:volumes;
-        const auto local_id=target.append(file.id,bytes,path);
-        const auto volume=register_volume(output,target,local_id);
-        insert.integer(1,file.id);insert.integer(2,file.group);insert.integer(3,file.symbol);
-        insert.integer(4,file.period);insert.integer(5,header.at("first_time"));insert.integer(6,last_time);
-        insert.integer(7,header.at("rows"));insert.integer(8,volume);insert.next();
-        sqlite3_reset(insert.statement);
+        batch.push(target,{{file.id,plan.path(file),std::move(bytes)},&file,header.at("first_time"),
+                           last_time,header.at("rows"),item.copy},publish);
         auto [schema_position,new_group]=schemas.try_emplace(file.group);
         auto& [original,group_schema]=schema_position->second;
         if(new_group) {
@@ -300,11 +314,8 @@ MkpStats pack_selected_mkp(Database& input,Database& output,Volumes& volumes,Vol
             } else schema["scale"]=std::max(schema.value("scale",0),descriptor.value("scale",0));
             schema["type"]=descriptor.at("type");
         }
-        stats.rows+=header.at("rows").get<int64_t>();
-        if(item.copy)++stats.copied;
-        else ++stats.reencoded;
-        report_mkp(options,path,target,local_id,item.copy,stats.files(),files.size());
     }
+    batch.flush(publish);
     for(const auto& [group,schema]:schemas) {
         Statement update(output,"UPDATE __group__ SET schema=? WHERE id=?");
         update.text(1,schema.output.dump());update.integer(2,group);update.next();
@@ -405,8 +416,8 @@ Json package(const fs::path& source,const fs::path& destination,const PackageOpt
         meta_set(output,"max_file_size",std::to_string(options.max_file_size));
         ensure_default_version(output);
 
-        Volumes volumes(work,options.max_file_size,"mkt.data.");
-        Volumes hot_volumes(work,options.max_file_size,"hot.data.");
+        Volumes volumes(work,options.max_file_size);
+        Volumes hot_volumes(work,std::nullopt);
         int64_t sqlite_rows=0;
         output.exec("BEGIN");
         const auto mkp=relocate?relocate_mkp(output,volumes,hot_volumes,hot_from,payloads,plan,options)

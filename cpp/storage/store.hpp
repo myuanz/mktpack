@@ -13,6 +13,7 @@
 namespace mktpack::storage {
 
 inline constexpr int64_t package_application_id = 0x4d4b5450;
+inline constexpr char hot_volume_name[] = "hot.data";
 
 struct TimefileEntry {
     int64_t id = 0;
@@ -44,31 +45,102 @@ void ensure_default_version(Database& db);
 // 解析 "<prefix><N>" 形式的正整数分卷号（如 "mkt.data." 或 "hot.data."）；不匹配返回 0。
 int64_t parse_volume_number(std::string_view path, std::string_view prefix);
 bool is_hot_volume(std::string_view path);
+void prune_hot_volumes(Database& db);
 
-// 统一 MKP 载荷读写与删除接口：按目录模式自动路由松散 .mkp 文件、binance 热卷 hot.data.1..M 或直接追加末尾 mkt.data.N。
+struct Blob {
+    int64_t id;
+    std::string label;
+    std::vector<uint8_t> bytes;
+};
+
+// 批次超限时只重放这一批。单条放不下由写入方切卷重试。
+template<class T = Blob>
+class BlobBatch {
+    std::vector<T> items_;
+    size_t bytes_ = 0;
+public:
+    void push(T item, auto&& write) {
+        constexpr size_t budget = 1024 * 1024;
+        if (bytes_ + item.bytes.size() > budget) flush(write);
+        bytes_ += item.bytes.size();
+        items_.push_back(std::move(item));
+        if (items_.size() >= volume_batch_size || bytes_ >= budget) flush(write);
+    }
+
+    void flush(auto&& write) {
+        if (items_.empty()) return;
+        if (!write(std::span<const T>(items_))) {
+            for (const auto& item : items_) write(std::span<const T>(&item, 1));
+        }
+        items_.clear();
+        bytes_ = 0;
+    }
+};
+
+class WritableVolume final : public Database {
+    std::optional<uint64_t> limit_;
+    std::optional<Statement> insert_;
+    bool has_entries_ = false;
+
+public:
+    WritableVolume(const std::filesystem::path& path, int flags, std::optional<uint64_t> limit);
+    void begin_blob_batch();
+
+    bool try_blobs(auto batch) {
+        if (!insert_) {
+            exec("CREATE TABLE blob(id INTEGER PRIMARY KEY,bytes BLOB NOT NULL)");
+            insert_.emplace(*this, "INSERT INTO blob(id,bytes) VALUES(?,?)");
+        }
+        return try_append(batch.front().label, batch.size(), [&] {
+            for (const auto& item : batch) insert_blob(*insert_, item.id, item.bytes);
+        });
+    }
+
+    bool try_append(const std::string& label, size_t count, auto&& write) {
+        if (!limit_) {
+            write();
+            return true;
+        }
+        exec("SAVEPOINT entry");
+        write();
+        const auto size = sqlite_file_size(*this);
+        if (size <= *limit_) {
+            exec("RELEASE entry");
+            has_entries_ = true;
+            return true;
+        }
+        exec("ROLLBACK TO entry;RELEASE entry");
+        if (count == 1 && !has_entries_)
+            throw std::runtime_error(label + "需要至少 " + std::to_string(size) +
+                                     " 字节分卷，超过 --max-file-size=" + std::to_string(*limit_));
+        return false;
+    }
+};
+
+// 打包库写入单个 hot.data 或直接追加到末尾 mkt.data.N。
 class PayloadStore {
     Database& db_;
     bool packed_ = false;
-    std::string write_prefix_ = "mkt.data.";
-    uint64_t max_file_size_ = default_max_file_size;
+    bool needs_prune_ = false;
+    std::optional<uint64_t> volume_limit_;
 
-    // 打包模式下的当前可写热卷状态（独立连接，可在主库事务内自由切卷）。
+    // 当前写入卷使用独立连接，只有冷卷需要切卷。
     int64_t active_hot_num_ = 0;
     int64_t active_hot_vol_id_ = 0;
     std::string active_hot_path_;
-    std::unique_ptr<Database> hot_db_;
-    std::optional<Statement> hot_insert_;
+    std::unique_ptr<WritableVolume> hot_db_;
     bool hot_in_txn_ = false;
     bool hot_batch_mode_ = false;
-    size_t hot_entries_ = 0;
+    struct PendingBlob : Blob { int64_t previous; };
+    BlobBatch<PendingBlob> pending_;
 
     std::map<std::string, std::unique_ptr<Database>> readonly_volumes_;
 
     Database& readonly_volume(const std::string& volume_path);
-    void open_hot_volume(int64_t num, bool create_new);
+    void open_hot_volume(int64_t num);
     void ensure_hot_open();
     void close_hot_volume(bool commit);
-    int64_t write_to_hot(int64_t id, std::span<const uint8_t> bytes, const std::string& label);
+    bool write_batch(std::span<const PendingBlob> batch);
 public:
     explicit PayloadStore(Database& database, uint64_t max_file_size_override = 0);
     PayloadStore(const PayloadStore&) = delete;
@@ -76,10 +148,10 @@ public:
     ~PayloadStore();
 
     bool packed() const noexcept { return packed_; }
-    uint64_t max_file_size() const noexcept { return max_file_size_; }
+    bool needs_prune() const noexcept { return needs_prune_; }
     std::filesystem::path loose_path(const std::string& group, const std::string& symbol, int period) const;
 
-    // 批量写入热卷时可开启 batch，减少单条 fsync；必须在主库 COMMIT 前调用 commit_hot_batch()。
+    // 批量写入时，必须在主库 COMMIT 前调用 commit_hot_batch() 写完待处理载荷并回填卷号。
     void begin_hot_batch();
     void commit_hot_batch();
     void rollback_hot_batch();
@@ -92,9 +164,9 @@ public:
     int64_t write_blob(int64_t group_id, const std::string& group,
                        int64_t symbol_id, const std::string& symbol,
                        int period, int64_t first_time, int64_t last_time, int64_t rows,
-                       std::span<const uint8_t> bytes);
+                       std::vector<uint8_t> bytes);
 
-    // 删除 __timefile__ 记录并清理松散文件或热卷 BLOB；不修改历史冷卷。
+    // 热卷的旧 BLOB 在整批索引提交后由 prune_hot_volumes 统一回收。
     void erase(const TimefileEntry& entry, const std::string& group, const std::string& symbol,
                std::vector<std::filesystem::path>* deferred_unlink = nullptr);
 

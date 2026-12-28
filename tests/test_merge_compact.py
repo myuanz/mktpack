@@ -1,4 +1,5 @@
 import csv
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import functools
@@ -119,7 +120,48 @@ def make_release_zip(zip_path: Path, meta: dict, data_dir: Path | None = None, s
     return len(raw_bytes), hashlib.sha256(raw_bytes).hexdigest()
 
 
-def test_meta_multi_hot_volumes_and_tail_cold_append(tmp_path):
+def test_cold_batch_replay_and_next_append(tmp_path):
+    rng = np.random.default_rng(11)
+
+    def source(name, sizes):
+        root = tmp_path / name
+        with closing(init_loose_dataset(root)) as db:
+            for symbol, rows in sizes.items():
+                times = np.arange(rows) * 60000 + ms('2024-01-01')
+                values = [str(v) for v in rng.integers(0, 2**32, rows)]
+                add_mkp(root, db, 'tick', symbol, 2024, times, values)
+        return root
+
+    base = tmp_path / 'packed'
+    original = source('original', {'A': 4000, 'B': 4000})
+    cli(original, 'package', base, '--max-file-size', '48KiB')
+    first = base / 'mkt.data.1'
+    with closing(sqlite3.connect(first)) as db:
+        old = db.execute('SELECT id,bytes FROM blob ORDER BY id').fetchall()
+    assert len(old) == 2
+
+    # A 的修订版在空卷放得下，在原卷放不下。整批回滚后 A 和 C 都应进入第二卷。
+    delta = source('delta', {'A': 8500, 'C': 1})
+    mktpack.merge_dataset(base, delta)
+    with closing(sqlite3.connect(first)) as db:
+        assert db.execute('SELECT id,bytes FROM blob ORDER BY id').fetchall() == old
+        assert db.execute('PRAGMA freelist_count').fetchone()[0] == 0
+    frozen = first.read_bytes()
+    extra = source('extra', {'D': 1})
+    mktpack.merge_dataset(base, extra)
+    assert first.read_bytes() == frozen
+    with closing(sqlite3.connect(base / 'mkt.sqlite')) as db:
+        paths = dict(db.execute('''
+            SELECT s.name,v.path FROM __timefile__ f
+            JOIN __symbols__ s ON s.id=f.symbol_id JOIN __volumes__ v ON v.id=f.volume_id
+        '''))
+    assert paths == {'A': 'mkt.data.2', 'B': 'mkt.data.1', 'C': 'mkt.data.2', 'D': 'mkt.data.2'}
+    for symbol, root in [('A', delta), ('B', original), ('C', delta), ('D', extra)]:
+        assert mktpack.open(base)['tick'].read(symbol=symbol).equals(
+            mktpack.open(root)['tick'].read(symbol=symbol))
+
+
+def test_single_hot_volume_and_tail_cold_append(tmp_path):
     rng = np.random.default_rng(7)
     bulk_times = lambda day: [ms(day) + i * 60000 for i in range(4000)]
     vals = lambda: [str(Decimal(int(v)) / 1000) for v in rng.integers(0, 2**30, 4000)]
@@ -146,7 +188,7 @@ def test_meta_multi_hot_volumes_and_tail_cold_append(tmp_path):
     first_vol_bytes = first_vol.read_bytes()
     assert (base / 'mkt.data.2').exists()
 
-    # 2. 切出 2025~2026 增量包并合入：因 __meta__.max_file_size = 32KiB，热卷自动切分为 hot.data.1 / hot.data.2+
+    # 合并的热卷允许超过冷卷上限。
     with sqlite3.connect(full_src / 'mkt.sqlite') as db:
         db.execute("UPDATE exchangeinfo SET version='v2'")
         db.commit()
@@ -155,19 +197,23 @@ def test_meta_multi_hot_volumes_and_tail_cold_append(tmp_path):
 
     merge_res = mktpack.merge_dataset(base, delta)
     assert merge_res['packed'] is True and merge_res['inserted'] == 3
-    hot_vols = sorted(base.glob('hot.data.*'))
-    assert len(hot_vols) >= 2
-    assert all(p.stat().st_size <= 32 * 1024 for p in hot_vols)
+    hot = base / 'hot.data'
+    assert list(base.glob('hot.data*')) == [hot]
+    assert hot.stat().st_size > 32 * 1024
     assert first_vol.read_bytes() == first_vol_bytes
     assert mktpack.open(base)['exchangeinfo'] == {'version': 'v2'}
     assert mktpack.open(base)['kline'].read().equals(mktpack.open(full_src)['kline'].read())
     check_ok(base)
 
-    # 3. compact --before 2026-01-01（不传 max_file_size，自动沿用 __meta__）：2025 封存进冷卷，2026 留 hot.data.1，mkt.data.1 零改动
+    # 重建热卷时仍允许超限，封存到冷卷时恢复分卷上限。
+    c0 = mktpack.compact(base, before='2025-01-01')
+    assert c0['hot_files'] == 3 and c0['hot_volumes'] == 1
+    assert hot.stat().st_size > 32 * 1024
     c1 = mktpack.compact(base, before='2026-01-01')
     assert c1['cold_files'] == 2 and c1['hot_files'] == 1 and c1['hot_volumes'] == 1
     assert first_vol.read_bytes() == first_vol_bytes
-    assert [p.name for p in sorted(base.glob('hot.data.*'))] == ['hot.data.1']
+    assert list(base.glob('hot.data*')) == [hot]
+    assert all(p.stat().st_size <= 32 * 1024 for p in base.glob('mkt.data.*'))
     assert mktpack.open(base)['kline'].read().equals(mktpack.open(full_src)['kline'].read())
     check_ok(base)
 
@@ -176,7 +222,7 @@ def test_meta_multi_hot_volumes_and_tail_cold_append(tmp_path):
     cold_before = sorted(base.glob('mkt.data.*'))
     c2 = mktpack.compact(base, before='2027-01-01')
     assert c2['hot_files'] == 0 and c2['created_volumes'] == 0 and c2['appended_tail'] is True
-    assert not list(base.glob('hot.data.*'))
+    assert not list(base.glob('hot.data*'))
     assert sorted(base.glob('mkt.data.*')) == cold_before
     assert first_vol.read_bytes() == first_vol_bytes
     assert mktpack.open(base)['kline'].read().equals(mktpack.open(full_src)['kline'].read())
@@ -185,18 +231,79 @@ def test_meta_multi_hot_volumes_and_tail_cold_append(tmp_path):
 
 def test_binance_package_auto_splits_hot_and_cold(tmp_path):
     src = tmp_path / 'binance-src'
+    year = datetime.now(timezone.utc).year
+    times = [ms(f'{year}-01-01') + i * 60000 for i in range(4000)]
+    values = list(map(str, np.random.default_rng(11).integers(0, 2**30, len(times))))
     with init_loose_dataset(src) as db:
         db.execute("INSERT INTO __meta__(key,value) VALUES('port','binance')")
-        add_mkp(src, db, 'kline', 'BTCUSDT', 2024, [ms('2024-06-01')], ['100.0'])
-        add_mkp(src, db, 'kline', 'BTCUSDT', 202611, [ms('2026-11-01')], ['200.0'])
+        add_mkp(src, db, 'kline', 'BTCUSDT', year-1, [ms(f'{year-1}-06-01')], ['100.0'])
+        add_mkp(src, db, 'kline', 'BTCUSDT', year*100+1, times, values)
 
     pkg = tmp_path / 'binance-pkg'
-    res = cli(src, 'package', pkg, '--max-file-size', '1MiB')
+    res = cli(src, 'package', pkg, '--max-file-size', '8KiB')
     assert res['volumes'] == 1 and res['hot_volumes'] == 1
-    assert (pkg / 'mkt.data.1').exists() and (pkg / 'hot.data.1').exists()
+    assert (pkg / 'mkt.data.1').stat().st_size <= 8192
+    assert (pkg / 'hot.data').stat().st_size > 8192
+    assert list(pkg.glob('hot.data*')) == [pkg / 'hot.data']
+    cli(pkg, 'compact', '--before', f'{year+1}-01-01', error='需要至少')
+    assert not (pkg / 'mkt.data.2').exists()
     assert mktpack.meta(pkg)['port'] == 'binance'
     assert mktpack.open(pkg)['kline'].read().equals(mktpack.open(src)['kline'].read())
     check_ok(pkg)
+
+
+def test_hot_volume_reuses_free_pages(tmp_path):
+    base, delta = tmp_path / 'base', tmp_path / 'delta'
+    with init_loose_dataset(base) as db:
+        db.executescript("""
+            PRAGMA application_id=0x4d4b5450;
+            INSERT INTO __meta__ VALUES ('port','binance');
+        """)
+    times = [ms('2024-01-01') + i * 60000 for i in range(4000)]
+    values = list(map(str, np.random.default_rng(9).integers(0, 2**30, len(times))))
+    hot = base / 'hot.data'
+    with init_loose_dataset(delta) as db:
+        def replace(rows):
+            add_mkp(delta, db, 'kline', 'AAA', 202401, times[:rows], values[:rows])
+            mktpack.merge_dataset(base, delta)
+            with sqlite3.connect(hot) as volume:
+                return volume.execute('PRAGMA freelist_count').fetchone()[0]
+
+        assert replace(len(times)) == 0
+        size = hot.stat().st_size
+        assert replace(1) > 0
+        assert hot.stat().st_size == size
+        assert replace(len(times)) == 0
+        assert hot.stat().st_size == size
+    check_ok(base)
+
+
+def test_compact_consolidates_numbered_hot_volumes(tmp_path):
+    base, delta = tmp_path / 'base', tmp_path / 'delta'
+    with init_loose_dataset(base) as db:
+        db.executescript("""
+            PRAGMA application_id=0x4d4b5450;
+            INSERT INTO __meta__ VALUES ('port','binance'),('max_file_size','32768');
+        """)
+    with init_loose_dataset(delta) as db:
+        for symbol in ['AAA', 'BBB']:
+            add_mkp(delta, db, 'kline', symbol, 202401, [ms('2024-01-01')], ['10'])
+    for i, symbol in enumerate(['AAA', 'BBB'], 1):
+        mktpack.merge_dataset(base, delta, symbols=[symbol])
+        name = f'hot.data.{i}'
+        (base / 'hot.data').rename(base / name)
+        with sqlite3.connect(base / 'mkt.sqlite') as db:
+            db.execute("UPDATE __volumes__ SET path=? WHERE path='hot.data'", (name,))
+    with sqlite3.connect(delta / 'mkt.sqlite') as db:
+        add_mkp(delta, db, 'kline', 'AAA', 202401, [ms('2024-01-01')], ['11'])
+    assert mktpack.merge_dataset(base, delta, symbols=['AAA'])['updated'] == 1
+    with closing(sqlite3.connect(base / 'hot.data.1')) as db:
+        assert db.execute('SELECT count(*) FROM blob').fetchone() == (0,)
+    result = mktpack.compact(base, before='2024-01-01')
+    assert result['hot_volumes'] == 1 and result['hot_files'] == 2
+    assert list(base.glob('hot.data*')) == [base / 'hot.data']
+    assert mktpack.open(base)['kline'].read().equals(mktpack.open(delta)['kline'].read())
+    check_ok(base)
 
 
 def test_merge_zip_members(tmp_path):
@@ -378,7 +485,7 @@ def test_ctp_futures_direct_import_into_package(tmp_path):
 
     imp = mktpack.import_ctp_ticks(packed, mirror)
     assert imp['imported'] == 1 and imp['skipped'] == 1 and imp['blocks'] == 1
-    assert not list(packed.glob('hot.data.*'))
+    assert not list(packed.glob('hot.data*'))
     assert [p.name for p in packed.glob('mkt.data.*')] == ['mkt.data.1']
     assert not (packed / 'tick').exists()
     assert mktpack.open(packed)['tick'].read().equals(mktpack.open(loose)['tick'].read())

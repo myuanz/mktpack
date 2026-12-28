@@ -336,13 +336,13 @@ int main() {
         expect(url_encode("币/USDT",true)=="%E5%B8%81/USDT","非ASCII品种路径未转义");
     }
     {
-        // 打包数据集直接通过 PayloadStore 写入热卷 hot.data，并支持月包覆盖与合年
+        // 日包与后续发布的月包应指向同一月块。
         const auto packed=root/"packed-download";
         fs::create_directories(packed);
         {
             storage::Database init(packed/"mkt.sqlite",SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE);
             storage::create_index(init);
-            init.exec("PRAGMA application_id=0x4d4b5450");
+            init.exec("PRAGMA application_id=0x4d4b5450;INSERT INTO __meta__ VALUES('max_file_size','4096')");
         }
         Options p; p.root=packed; p.groups={"kline"}; p.symbols={"BTCUSDT"};
         p.start=timestamp("2024-01-01"); p.end=timestamp("2024-02-01"); p.jobs=1;
@@ -350,10 +350,18 @@ int main() {
         responses[host+"?list-type=2&prefix="+monthly]=listing({});
         responses[host+day]=zipped("1704067200000,1,3,1,2,10,0,0,0,4,0,0\n");
         download(p);
-        expect(fs::exists(packed/"hot.data.1"),"打包数据集下载未生成 hot.data.1");
+        expect(fs::file_size(packed/"hot.data")>4096,"热卷应允许超过冷卷上限");
         expect(!fs::exists(packed/"kline/BTCUSDT/2024.mkp"),"打包数据集不应写出松散 mkp");
         expect(mktpack::check_dataset(packed)["errors"].empty(),"打包数据集热卷校验失败");
         expect(mktpack::describe(packed,"kline","BTCUSDT")["rows"]==1,"打包数据集热卷行数错误");
+        {
+            DB db(packed/"mkt.sqlite");
+            const auto id=db.file_id("kline","BTCUSDT",202401);
+            storage::Database hot(packed/"hot.data");
+            storage::Statement files(hot,"SELECT id FROM blob");
+            expect(id && files.next() && files.integer(0)==id && !files.next(),"日块合并后热卷仍有旧载荷");
+            expect(db.completed(db.source(day,"kline","BTCUSDT","2024-01-01"),true),"日包未指向新月块");
+        }
         responses[host+"?list-type=2&prefix="+monthly]=listing({month});
         responses[host+month]=zipped("1704067200000,1.1,3.1,1.1,2.1,10.1,0,0,0,4.1,0,0\n1704153600000,2.1,4.1,2.1,3.1,12.1,0,0,0,5.1,0,0\n");
         download(p);
@@ -363,6 +371,46 @@ int main() {
         p.full=true;
         download(p);
         expect(requests>=before_packed && mktpack::describe(packed,"kline","BTCUSDT")["rows"]==2,"打包数据集全量核验失败");
+        p.end=timestamp("2024-03-01");
+        responses[host+"?list-type=2&prefix="+monthly]=listing({month,february});
+        download(p);
+        DB db(packed/"mkt.sqlite");
+        const auto entries=db.store.list(storage::group_id(db,"kline"),storage::symbol_id(db,"BTCUSDT"));
+        expect(entries.size()==2 && entries[0].period==202401 && entries[1].period==202402,"跨年归档应保留独立月块");
+        expect(query(packed,"kline",p.symbols,p.start,p.end).rows==3,"跨月读取行数错误");
+    }
+    {
+        // 在更新索引时中断，回收只能删除未提交的月块。
+        auto p=options;
+        p.root=root/"interrupted-merge"; p.start=timestamp("2024-01-01"); p.end=timestamp("2024-02-01");
+        p.groups={"kline"}; p.symbols={"BTCUSDT"}; p.full=false;
+        fs::create_directories(p.root);
+        {
+            storage::Database db(p.root,SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE);
+            storage::create_index(db);
+            db.exec("PRAGMA application_id=0x4d4b5450;"
+                    "CREATE TRIGGER stop_merge BEFORE DELETE ON __timefile__ BEGIN SELECT RAISE(ABORT,'stop'); END");
+        }
+        responses[host+"?list-type=2&prefix="+monthly]=listing({});
+        bool interrupted=false;
+        try { download(p); } catch(const std::exception&) { interrupted=true; }
+        expect(interrupted,"未触发索引回滚");
+        {
+            DB db(p.root/"mkt.sqlite");
+            expect(db.file_id("kline","BTCUSDT",20240101) && query(p.root,"kline",p.symbols,p.start,p.end).rows==1,
+                   "回滚后日块不可读");
+            db.exec("DROP TRIGGER stop_merge");
+        }
+        download(p);
+        DB db(p.root/"mkt.sqlite");
+        expect(db.file_id("kline","BTCUSDT",202401) && check_dataset(p.root)["errors"].empty(),"重试合月失败");
+        // 模拟旧库中只有一月数据的年块，补录二月不能产生重叠的月块。
+        db.exec("UPDATE __timefile__ SET period=2024");
+        p.start=timestamp("2024-02-01"); p.end=timestamp("2024-03-01");
+        responses[host+"?list-type=2&prefix="+monthly]=listing({february});
+        download(p);
+        const auto entries=db.store.list(storage::group_id(db,"kline"),storage::symbol_id(db,"BTCUSDT"));
+        expect(entries.size()==1 && entries.front().period==2024 && entries.front().rows==2,"补录旧年块丢失数据或重复归档");
     }
     fs::remove_all(root);
 }

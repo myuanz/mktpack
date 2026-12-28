@@ -287,6 +287,22 @@ def test_full_package_preserves_index_metadata(source, tmp_path):
     assert mktpack.open(filtered)['kline'].describe()['schema']['value']['scale'] == original_scale
 
 
+def test_cold_volume_rollover_preserves_batch(source, tmp_path):
+    root, db = source
+    times = np.arange(18000) * 60000 + milliseconds('2024-01-01')
+    values = [str(v) for v in np.random.default_rng(7).integers(0, 2**32, len(times))]
+    for i in range(16):
+        add_file(root, db, 'kline', f'S{i}', 2024, times, values)
+    destination = tmp_path / 'packed'
+    limit = 1024 * 1024 - 1
+    result = run_package(root, destination, max_file_size=limit)
+    assert result['volumes'] == 2
+    assert all(p.stat().st_size <= limit for p in destination.glob('mkt.data.*'))
+    assert payloads(destination) == {
+        p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob('*.mkp')
+    }
+
+
 def test_size_boundary_rejection_and_index_warning(source, tmp_path):
     root, _ = source
     selection = dict(groups=['kline'], symbols=['BTCUSDT'], start=20240101, end=20250101)
