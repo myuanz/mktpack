@@ -257,10 +257,12 @@ void estimates() {
     d = column(info(bytes));
     expect(d.at("parameters") == Json{{"k", 3}} && !d.contains("candidates") && decode(bytes).columns == t.columns,
            "估计式内部的候选仅影响参数值");
+    expect(decode(bytes).encoding->columns.empty(), "存在可用的估计分支时不要固定结果");
     nested.program = "x { @k=median(round(x/@absent)) @l=7 return x-@k-@l }";
     nested.columns["x"].parameters = {{"k", -5}, {"l", 3}};
     bytes = encode(t, nested);
     expect(residuals(bytes) == Values{4, 5, 6} && decode(bytes).columns == t.columns, "显式参数优先，跳过估计式");
+    expect(encode(decode(bytes)) == bytes, "重写时保留缺少估计输入的绑定和常量覆盖值");
     nested.columns.clear();
     nested.program = "x { @k=median(round(x/@absent)) return adaptive(x,x-@k) }";
     bytes = encode(sample({3, 3}), nested);
@@ -725,6 +727,51 @@ Bytes plain_header(Json header, std::span<const uint8_t> payload) {
     if (header.value("column_version", 1) == 2) compact_columns(header);
     const auto text = header.dump();
     return with_header({reinterpret_cast<const uint8_t*>(text.data()), text.size()}, payload);
+}
+
+void rewrite_programs() {
+    Encoding estimate{"x { @k=median(round(x/1)) return x-@k }"};
+    auto a = decode(encode(sample({2, 2}), estimate));
+    auto b = decode(encode(sample({7, 8, 9}), estimate));
+    auto bytes = encode(merge({a, b}));
+    auto header = info(bytes);
+    expect(header.at("program").at("source") == estimate.program &&
+           column(header).at("parameters").at("k") == 7, "合并后应按整块重估参数");
+    expect(decode(bytes).columns.at("x") == Values{2, 2, 7, 8, 9}, "重复时间应保留原顺序");
+
+    Encoding fixed{"x { return minimize!(x-@offset,x) }"};
+    fixed.columns["x"].candidates = {1};
+    auto first = decode(encode(sample({10, 10}), fixed));
+    fixed.columns["x"].candidates = {0};
+    fixed.columns["x"].parameters["offset"] = 20;
+    auto second = decode(encode(sample({20, 20}), fixed));
+    fixed.columns["x"].parameters["offset"] = 30;
+    auto third = decode(encode(sample({30}), fixed));
+    auto combined = merge({first, second, third});
+    const auto& binding = combined.encoding->columns.at("x");
+    expect(binding.parameters.at("offset") == 20 && binding.candidates.empty() && binding.layouts.empty(),
+           "同一程序的不同路径应合并外部绑定，不固定旧路径");
+    expect(decode(encode(combined)).columns == combined.columns, "外部参数不同的块仍应精确恢复");
+    expect(merge({sample({1}), second}).encoding->program == fixed.program, "原始数据沿用已有程序");
+    auto decimal = sample({1234});
+    decimal.schema["x"] = {{"type", "real"}, {"scale", 2}};
+    const auto scaled = decode(encode(merge({first, decode(encode(decimal, fixed))})));
+    expect(scaled.encoding->program == fixed.program && scaled.schema.at("x").at("scale") == 2 &&
+           scaled.columns.at("x") == Values{1000, 1000, 1234}, "同 DSL 不同尺度按最高精度合并");
+    auto defaults = decode(encode(sample({1})));
+    reject([&] { merge({defaults, second}); });
+    reject([&] { merge({second, defaults}); });
+    reject([&] { merge({a, second}); });
+
+    auto t = sample({4, 5});
+    t.columns["open"] = t.columns["close"] = t.columns["high"] = {10, 20};
+    t.columns["low"] = {11, 21};
+    for (auto name : {"open", "close", "high", "low"}) t.schema[name] = {{"type", "integer"}};
+    Encoding raw{"high {return high} low {return low}"};
+    const auto restored = decode(encode(t, raw));
+    expect(decode(encode(restored)).columns == t.columns, "重写应保留越界行情");
+    expect(decode(encode(merge({restored, restored}))).columns.at("low") == Values{11, 21, 11, 21},
+           "合并后应能用原程序写回越界行情");
 }
 
 void shared_programs() {
@@ -1218,6 +1265,7 @@ int main(int argc, char**) {
     schema_cases();
     compact_header();
     shared_parameters();
+    rewrite_programs();
     shared_programs();
     projection();
     projection_scratch();

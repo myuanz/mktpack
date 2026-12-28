@@ -13,5 +13,7 @@ def write(
     schema: dict[str, Any] | None = None,
     metadata: dict[str, Any] | None = None,
     lossy_taker: bool = False,
+    program: str | None = None,
+    parameters: dict[str, dict[str, int]] | None = None,
 ) -> None: ...
 def info(path: _Path) -> dict[str, Any]: ...

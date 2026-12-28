@@ -416,5 +416,46 @@ int main() {
         const auto entries=db.store.list(storage::group_id(db,"kline"),storage::symbol_id(db,"BTCUSDT"));
         expect(entries.size()==1 && entries.front().period==2024 && entries.front().rows==2,"补录旧年块丢失数据或重复归档");
     }
+    for (bool packed : {false, true}) {
+        Options p;
+        p.root=root/(packed?"dsl-packed":"dsl-loose");
+        p.symbols={"BTCUSDT"};
+        p.groups.clear();
+        fs::create_directories(p.root);
+        if (packed) {
+            storage::Database init(p.root,SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE);
+            init.exec("PRAGMA application_id=0x4d4b5450");
+        }
+        download(p);
+        DB db(p.root/"mkt.sqlite");
+        auto group=storage::group_id(db,"oi"), symbol=storage::symbol_id(db,"BTCUSDT");
+        auto entries=[&] { return db.store.list(group,symbol); };
+        auto put=[&](const std::string& day, int value, const std::string& program) {
+            Table t;
+            t.symbol="BTCUSDT";
+            t.schema={{"time",{{"type","timestamp"}}},{"x",{{"type","integer"}}}};
+            t.columns={{"time",{timestamp(day)}},{"x",{value}}};
+            if (!program.empty()) t=decode(encode(t,{program}));
+            auto source=db.source("BTCUSDT-"+day+".zip","oi","BTCUSDT",day);
+            store_source(db,p,"oi","BTCUSDT",day,source,std::move(t));
+        };
+        const std::string a="x { return x }", b="x { return x-x' }";
+        put("2024-01-01",1,a);
+        put("2024-01-02",2,b);
+        consolidate(db,p,"oi","BTCUSDT");
+        auto days=entries();
+        expect(days.size()==2 && days[0].period==20240101 && days[1].period==20240102,
+               "不同 DSL 的日块不得合并");
+        expect(db.store.read(days[0],"oi","BTCUSDT").encoding->program==a &&
+               db.store.read(days[1],"oi","BTCUSDT").encoding->program==b,"跳过归档后程序应保持不变");
+        put("2024-01-02",3,a);
+        consolidate(db,p,"oi","BTCUSDT");
+        auto archived=entries();
+        expect(archived.size()==1 && archived[0].period==(packed?202401:2024),"同 DSL 日块应正常归档");
+        put("2024-01-01",4,"");
+        auto updated=db.store.read(entries().front(),"oi","BTCUSDT");
+        expect(updated.encoding->program==a && updated.columns.at("x")==std::vector<int64_t>{4,3},
+               "补录原始数据时应沿用原块程序");
+    }
     fs::remove_all(root);
 }

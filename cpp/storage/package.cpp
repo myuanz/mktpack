@@ -253,11 +253,10 @@ MkpStats pack_selected_mkp(Database& input,Database& output,Volumes& volumes,Vol
                 auto block=programs.open(bytes,file.ids,plan.symbols.at(file.symbol),file.rows,file.first,file.last);
                 auto task=[bytes=std::move(bytes),block=std::move(block),start=options.start,end=options.end]() mutable {
                     auto& [header,offset]=block;
-                    Encoding encoding;
-                    auto table=detail::decode_body(bytes,header,offset,nullptr,{},&encoding);
+                    auto table=detail::decode_body(bytes,header,offset);
                     slice(table,start,end);
                     if(table.columns.at("time").empty()) return std::vector<uint8_t>{};
-                    return encode(std::move(table),encoding);
+                    return encode(std::move(table));
                 };
                 pending.push_back({index,false,{},std::async(options.jobs==1?std::launch::deferred:std::launch::async,std::move(task))});
             }

@@ -161,8 +161,27 @@ NB_MODULE(_native, module) {
 
     auto raw=module.def_submodule("raw","单个 .mkp 文件的底层读写与头部检查接口。");
     raw.def("write", [](const fs::path& path,nb::handle source,nb::handle schema,
-                       nb::handle metadata,bool lossy_taker) {
-        auto table=mktpack::bindings::table_from_arrow(source,json_argument(schema),json_argument(metadata));
+                       nb::handle metadata,bool lossy_taker,const std::optional<std::string>& program,
+                       nb::handle parameters) {
+        auto spec=json_argument(schema);
+        auto bindings=json_argument(parameters);
+        mktpack::Encoding encoding;
+        if (program) encoding.program=*program;
+        else {
+            nb::object attrs=source.attr("schema").attr("metadata");
+            if (!attrs.is_none()) {
+                auto value=attrs.attr("get")(nb::bytes("mktpack.dsl"));
+                if (!value.is_none()) {
+                    auto saved=mktpack::Json::parse(nb::cast<std::string>(value.attr("decode")()));
+                    encoding.program=saved.at("source");
+                    if (schema.is_none()) spec=std::move(saved.at("schema"));
+                    if (parameters.is_none()) bindings=std::move(saved["parameters"]);
+                }
+            }
+        }
+        for (const auto& [name,values]:bindings.items())
+            values.get_to(encoding.columns[name].parameters);
+        auto table=mktpack::bindings::table_from_arrow(source,std::move(spec),json_argument(metadata));
         if (lossy_taker) {
             try {
                 mktpack::set_taker_encoding(table.schema,true);
@@ -171,17 +190,31 @@ NB_MODULE(_native, module) {
             }
         }
         nb::gil_scoped_release release;
-        mktpack::write(path,table);
+        mktpack::write(path,table,encoding);
     },nb::arg("path"),nb::arg("table"),nb::kw_only(),nb::arg("schema")=nb::none(),
       nb::arg("metadata")=nb::none(),nb::arg("lossy_taker")=false,
+      nb::arg("program")=nb::none(),nb::arg("parameters")=nb::none(),
       "将 pyarrow.Table 写入单个 .mkp 文件。");
     raw.def("read", [](const fs::path& path) {
         mktpack::QueryResult result;
+        std::string dsl;
         {
             nb::gil_scoped_release release;
-            result=mktpack::file_result(path);
+            auto table=mktpack::read(path);
+            result=mktpack::file_result(table);
+            if (table.encoding && !table.encoding->program.empty()) {
+                mktpack::Json saved={{"source",table.encoding->program},{"schema",std::move(table.schema)}};
+                for (const auto& [name,options]:table.encoding->columns)
+                    saved["parameters"][name]=options.parameters;
+                dsl=saved.dump();
+            }
         }
-        return mktpack::bindings::arrow_table(std::move(result));
+        auto output=mktpack::bindings::arrow_table(std::move(result));
+        if (dsl.empty()) return output;
+        // 仅在 Arrow 表上携带重写信息，不写入 MKP 的应急 metadata。
+        nb::dict attrs;
+        attrs[nb::bytes("mktpack.dsl")]=nb::bytes(dsl.data(),dsl.size());
+        return output.attr("replace_schema_metadata")(attrs);
     },nb::arg("path"),"读取单个 .mkp 文件并返回 pyarrow.Table。");
     raw.def("info", [](const fs::path& path) {return python_value(mktpack::info(path));},nb::arg("path"),
             "仅读取单个 .mkp 文件头元数据并返回 dict。");

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -17,12 +18,6 @@ inline std::filesystem::path utf8_path(std::string_view text) {
 }
 using Json=nlohmann::json;
 using Columns=std::map<std::string,std::vector<int64_t>>;
-struct Table {
-    Columns columns;
-    Json schema=Json::object();
-    Json metadata=Json::object();
-    std::string symbol;
-};
 // 选中路径按从外到内、从左到右的顺序指定分支，编号从 0 起，共享节点只填一次。
 // 指定的前缀固定，余下分支按预算选择。
 struct ColumnEncoding {
@@ -36,8 +31,18 @@ struct Encoding {
     std::map<std::string,ColumnEncoding> columns;
     SearchBudget budget = SearchBudget::Balanced;
 };
-std::vector<uint8_t> encode(const Table& table,const Encoding& encoding={});
-std::vector<uint8_t> encode(Table&& table,const Encoding& encoding={});
+struct Table {
+    Columns columns;
+    Json schema=Json::object();
+    Json metadata=Json::object();
+    std::string symbol;
+    // 原始数据尚未绑定程序。已编码块的空源码表示默认 DSL。
+    std::optional<Encoding> encoding;
+};
+std::vector<uint8_t> encode(const Table& table);
+std::vector<uint8_t> encode(Table&& table);
+std::vector<uint8_t> encode(const Table& table,const Encoding& encoding);
+std::vector<uint8_t> encode(Table&& table,const Encoding& encoding);
 Table decode(std::span<const uint8_t> bytes);
 Table decode(std::span<const uint8_t> bytes,const std::vector<std::string>& requested);
 Table decode(const std::vector<uint8_t>& bytes);
@@ -45,8 +50,10 @@ Table decode(const std::vector<uint8_t>& bytes,const std::vector<std::string>& r
 Json info(const std::filesystem::path& path);
 Json info(const std::vector<uint8_t>& bytes);
 Table read(const std::filesystem::path& path);
-void write(const std::filesystem::path& path,const Table& table,const Encoding& encoding={});
+void write(const std::filesystem::path& path,const Table& table);
+void write(const std::filesystem::path& path,const Table& table,const Encoding& encoding);
 void write(const std::filesystem::path& path,const std::vector<uint8_t>& bytes);
+std::optional<Table> merge_if_same_program(const std::vector<Table>& tables);
 Table merge(const std::vector<Table>& tables);
 void merge_files(const std::vector<std::filesystem::path>& paths,const std::filesystem::path& destination);
 int64_t rescale(__int128 value,int from,int to);

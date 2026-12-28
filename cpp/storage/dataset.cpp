@@ -477,13 +477,9 @@ void for_each_payload(const std::filesystem::path& root, const std::vector<Entry
 }
 }
 
-QueryResult file_result(const std::filesystem::path& path) {
-    const auto header=info(path);
-    Json schema=Json::object();
-    for (const auto& column : header.at("columns"))
-        schema[column.at("name").get<std::string>()]=column;
-    auto names=output_names(schema,!header.value("symbol","").empty(),{});
-    return single_file_result(read(path),schema,std::move(names));
+QueryResult file_result(const Table& table) {
+    auto names=output_names(table.schema,!table.symbol.empty(),{});
+    return single_file_result(table,table.schema,std::move(names));
 }
 
 QueryResult query(const std::filesystem::path& root, const std::string& group,

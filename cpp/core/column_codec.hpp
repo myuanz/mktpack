@@ -113,8 +113,8 @@ struct ColumnBuffer {
     int scale = 0;
 };
 Table decode_body(ByteSpan bytes, Json& header, size_t offset, const std::vector<std::string>* requested = nullptr,
-                  std::span<ColumnBuffer> output = {}, Encoding* rewrite = nullptr);
+                  std::span<ColumnBuffer> output = {});
 void decode_into(ByteSpan bytes,const std::vector<std::string>& requested,std::span<ColumnBuffer> output);
 Table decode_columns(ByteSpan bytes,Json& header,size_t offset,const std::vector<std::string>* requested,
-                     std::span<ColumnBuffer> output, Encoding* rewrite = nullptr);
+                     std::span<ColumnBuffer> output);
 }

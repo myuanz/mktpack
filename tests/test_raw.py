@@ -22,6 +22,47 @@ def test_exact_roundtrip(tmp_path):
     assert raw.read(rewritten).equals(restored)
 
 
+def test_custom_dsl_rewrite_and_merge(tmp_path):
+    from mktpack import _native
+
+    source = "high {return high} low {return low}"
+    table = pa.table({"time": [1, 2], "open": [10, 20], "close": [10, 20],
+                      "high": [10, 19], "low": [11, 20]})
+    first, second, target = (tmp_path / name for name in ("a.mkp", "b.mkp", "out.mkp"))
+    raw.write(first, table, program=source)
+    raw.write(second, raw.read(first).slice(1))
+    assert raw.info(second)["program"]["source"] == source
+    assert "metadata" not in raw.info(second)
+    _native.merge([str(first), str(second)], str(target))
+    assert raw.info(target)["program"]["source"] == source
+    assert raw.read(target)["high"].to_pylist() == [10, 19, 19]
+    assert raw.read(target)["low"].to_pylist() == [11, 20, 20]
+
+    before = target.read_bytes()
+    valid = table.set_column(3, "high", pa.array([10, 20])).set_column(4, "low", pa.array([10, 20]))
+    for other in (source + "\n", "high {return high-high'} low {return low}", ""):
+        raw.write(second, valid, program=other)
+        with pytest.raises(RuntimeError, match="不同 DSL"):
+            _native.merge([str(first), str(second)], str(target))
+        assert target.read_bytes() == before
+
+
+def test_custom_dsl_external_parameters(tmp_path):
+    source = "x {return x - @offset}"
+    data = pa.table({"time": [1, 2], "x": [Decimal("1.00"), Decimal("2.30")]})
+    path = tmp_path / "external.mkp"
+    raw.write(path, data, program=source, parameters={"x": {"offset": 4}})
+    restored = raw.read(path)
+    raw.write(path, restored)
+    header = raw.info(path)
+    x = next(c for c in header["columns"] if c["name"] == "x")
+    assert header["program"]["source"] == source and "metadata" not in header
+    assert x["parameters"] == {"offset": 4} and x["scale"] == 2
+    assert raw.read(path).equals(restored)
+    raw.write(path, restored, program="x {return x}")
+    assert raw.info(path)["program"]["source"] == "x {return x}"
+
+
 def test_explicit_metadata(tmp_path):
     table = pa.table({"time": [1], "symbol": ["CU2610"]})
     path = tmp_path / "note.mkp"

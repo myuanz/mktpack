@@ -173,6 +173,21 @@ void parameter_fields(Plan& plan, const ProgramIR& ir, Json* writing, const Json
     }
 }
 
+// 估计式可能用到只在写入时提供的参数。所有候选都缺输入时保留已有结果。
+bool keep_binding(const ProgramIR& ir, NodeId id, const BlockParameters& values) {
+    const auto& parameter = ir.nodes[id];
+    if (parameter.args.empty() || ir.nodes[parameter.args.front().node].op == Op::Literal) return true;
+    std::vector<bool> missing(id + 1);
+    auto unavailable = [&](Operand arg) { return missing[arg.node]; };
+    for (NodeId i = 0; i <= id; ++i) {
+        const auto& n = ir.nodes[i];
+        if (n.op == Op::Parameter && n.args.empty()) missing[i] = !values.contains(i);
+        else if (n.op == Op::Minimize) missing[i] = std::ranges::all_of(n.args, unavailable);
+        else missing[i] = std::ranges::any_of(n.args, unavailable);
+    }
+    return missing[id];
+}
+
 struct Trial {
     Plan plan;
     Route route;
@@ -649,19 +664,21 @@ void encode_columns(ColumnViews& columns, Columns& storage, Json schema, const E
 }
 
 Table decode_columns(ByteSpan bytes, Json& header, size_t offset, const std::vector<std::string>* requested,
-                     std::span<ColumnBuffer> buffers, Encoding* rewrite) {
+                     std::span<ColumnBuffer> buffers) {
     const bool predictive_v1 = header.value("column_version", 1) == 1;
     if (predictive_v1) header["program"] = {{"source", ""}};
     Program program(header, nullptr, nullptr, nullptr, requested);
-    if (rewrite && !predictive_v1) {
-        rewrite->program = header.at("program").at("source");
-        // 裁剪时重选路径、重新估计参数，保留只能从外部取得的绑定。
+    Table table;
+    if (buffers.empty() && !predictive_v1) {
+        auto& encoding = table.encoding.emplace();
+        encoding.program = header.at("program").at("source");
+        // 重写时重选路径，重新计算可估计的参数。
         const auto& ir = program.custom->ir;
         for (const auto& target : ir.targets) {
-            for (const auto& [id, value] : program.plans[target.column].parameters) {
-                const auto& node = ir.nodes[id];
-                if (node.args.empty() || ir.nodes[node.args.front().node].op == Op::Literal)
-                    rewrite->columns[ir.columns[target.column].name].parameters[node.parameter] = value;
+            const auto& parameters = program.plans[target.column].parameters;
+            for (const auto& [id, value] : parameters) {
+                if (keep_binding(ir, id, parameters))
+                    encoding.columns[ir.columns[target.column].name].parameters[ir.nodes[id].parameter] = value;
             }
         }
     }
@@ -674,7 +691,6 @@ Table decode_columns(ByteSpan bytes, Json& header, size_t offset, const std::vec
         offset += size;
     }
     check(offset == bytes.size(), "文件尾有多余字节");
-    Table table;
     const size_t rows = header.at("rows");
     std::vector<int64_t*> output(descriptions.size());
     // 投影以外的依赖列只活到本块恢复完毕，按工作线程复用。

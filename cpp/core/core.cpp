@@ -415,6 +415,13 @@ static Bytes encode_impl(const Table& table,Json schema,Columns& storage,const E
     return assemble(header,payload);
 }
 
+static const Encoding& inherited(const Table& table) {
+    static const Encoding defaults;
+    return table.encoding ? *table.encoding : defaults;
+}
+Bytes encode(const Table& table) { return encode(table,inherited(table)); }
+Bytes encode(Table&& table) { return encode(std::move(table),inherited(table)); }
+
 Bytes encode(const Table& table,const Encoding& encoding) {
     Columns storage;
     return encode_impl(table,table.schema,storage,encoding);
@@ -519,15 +526,16 @@ static Table decode_legacy(ByteSpan bytes,const Json& description,size_t offset,
 }
 
 Table detail::decode_body(ByteSpan bytes,Json& description,size_t offset,const std::vector<std::string>* requested,
-                          std::span<ColumnBuffer> output,Encoding* rewrite) {
+                          std::span<ColumnBuffer> output) {
     const size_t rows=description.at("rows");
     for (const auto& dest:output)
         check(dest.values.size()==rows,"索引行数与载荷不一致");
     const bool legacy=description.value("column_version",1)==1;
     auto table=!legacy || description.value("codec","")=="predictive"
-        ? decode_columns(bytes,description,offset,requested,output,rewrite)
+        ? decode_columns(bytes,description,offset,requested,output)
         : decode_legacy(bytes,description,offset,requested,output);
     if (output.empty()) {
+        if (legacy) table.encoding.emplace();
         table.symbol=description.value("symbol","");
         if (auto it=description.find("metadata"); it!=description.end()) {
             table.metadata=std::move(*it);
@@ -589,13 +597,29 @@ void write(const std::filesystem::path& path, const std::vector<uint8_t>& bytes)
     std::filesystem::rename(temporary,path);
 }
 
-void write(const std::filesystem::path& path, const Table& table,const Encoding& encoding) {
+void write(const std::filesystem::path& path,const Table& table) {
+    write(path,encode(table));
+}
+void write(const std::filesystem::path& path,const Table& table,const Encoding& encoding) {
     write(path,encode(table,encoding));
 }
 
-Table merge(const std::vector<Table>& inputs) {
+std::optional<Table> merge_if_same_program(const std::vector<Table>& inputs) {
     Table output;
     if (inputs.empty()) return output;
+    for (const auto& table:inputs) {
+        if (!table.encoding) continue;
+        if (!output.encoding) {
+            output.encoding=table.encoding;
+            continue;
+        }
+        if (output.encoding->program!=table.encoding->program) return std::nullopt;
+        // 各块可能选了不同分支。补齐外部参数，同名值沿用首次出现的绑定。
+        for (const auto& [name,options]:table.encoding->columns) {
+            auto& parameters=output.encoding->columns[name].parameters;
+            parameters.insert(options.parameters.begin(),options.parameters.end());
+        }
+    }
     output.symbol=inputs.front().symbol;
     output.metadata=inputs.front().metadata;
     output.schema=inputs.front().schema;
@@ -626,6 +650,12 @@ Table merge(const std::vector<Table>& inputs) {
         for (size_t i=0;i<values.size();++i) values[i]=copy[order[i]];
     }
     return output;
+}
+
+Table merge(const std::vector<Table>& inputs) {
+    auto result=merge_if_same_program(inputs);
+    check(result.has_value(),"不同 DSL 的数据不能合并为一个块");
+    return std::move(*result);
 }
 
 void merge_files(const std::vector<std::filesystem::path>& paths,const std::filesystem::path& destination) {

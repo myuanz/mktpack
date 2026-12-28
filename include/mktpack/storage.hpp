@@ -105,7 +105,7 @@ using Projection = std::optional<std::vector<std::string>>;
 QueryResult query(const std::filesystem::path& root, const std::string& group,
                   const std::vector<std::string>& symbols, int64_t start, int64_t end,
                   const Projection& requested = {});
-QueryResult file_result(const std::filesystem::path& path);
+QueryResult file_result(const Table& table);
 Json check_dataset(const std::filesystem::path& root);
 inline constexpr uint64_t default_max_file_size=8ULL*1024*1024*1024;
 struct PackageOptions {

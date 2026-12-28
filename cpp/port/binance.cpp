@@ -313,7 +313,9 @@ void consolidate(DB& db, const Options& options, const std::string& group, const
         std::vector<Table> tables;
         tables.reserve(items.size());
         for (const auto& item:items) tables.push_back(db.store.read(item,group,symbol));
-        auto table=merge(tables);
+        auto merged=merge_if_same_program(tables);
+        if (!merged) continue;
+        auto& table=*merged;
         if (table.columns.contains("taker_buy_volume")) set_taker_encoding(table.schema,options.lossy_taker);
         const auto& time=table.columns.at("time");
         auto bytes=encode(table);
