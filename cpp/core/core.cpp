@@ -208,14 +208,16 @@ static size_t unpack_bytes_avx2(const uint8_t* raw, uint64_t* out, size_t rows, 
 }
 #endif
 
-const uint64_t* unpack_stream(ByteSpan bytes, size_t offset, const Json& descriptor, size_t rows, uint64_t* output) {
-    const size_t size=descriptor.at("size"),raw_size=descriptor.at("raw_size");
+const uint64_t* unpack_stream(ByteSpan bytes, size_t offset, Stream descriptor, size_t rows, uint64_t* output) {
+    const size_t size=descriptor.at("size");
     const int bits=descriptor.at("bits"),mode=descriptor.at("mode");
     check(offset<=bytes.size() && size<=bytes.size()-offset,"载荷截断");
     // v1 的字节排列补足 8 个平面，v2 只写有效字节。
-    auto expected=stream_size(rows,mode,bits);
-    if (mode==1 && descriptor.contains("transform")) expected=rows*8;
-    check(raw_size==expected,"原始长度错误");
+    auto raw_size=stream_size(rows,mode,bits);
+    if (descriptor.data.is_object()) {
+        if (mode==1 && descriptor.data.contains("transform")) raw_size=rows*8;
+        check(descriptor.data.at("raw_size")==raw_size,"原始长度错误");
+    }
 
     struct Scratch {
         struct FreeDCtx { void operator()(ZSTD_DCtx* ctx) const { ZSTD_freeDCtx(ctx); } };
@@ -308,7 +310,7 @@ const ZSTD_DDict* header_ddict(unsigned dict_id) {
 }
 
 Json parse_header_region(ByteSpan region) {
-    if (!is_zstd_frame(region)) return Json::parse(region.begin(),region.end());
+    if (!is_zstd_frame(region)) return parse_header_json({reinterpret_cast<const char*>(region.data()),region.size()});
     const auto raw_size=ZSTD_getFrameContentSize(region.data(),region.size());
     check(raw_size!=ZSTD_CONTENTSIZE_ERROR && raw_size!=ZSTD_CONTENTSIZE_UNKNOWN && raw_size<=64ULL*1024*1024,
           "MKP 压缩头部长度无效");
@@ -316,12 +318,13 @@ Json parse_header_region(ByteSpan region) {
     struct FreeDCtx { void operator()(ZSTD_DCtx* d) const { ZSTD_freeDCtx(d); } };
     thread_local std::unique_ptr<ZSTD_DCtx,FreeDCtx> dctx(ZSTD_createDCtx());
     check(bool(dctx),"无法创建解压上下文");
-    std::string text(static_cast<size_t>(raw_size),'\0');
+    thread_local std::string text;
+    text.resize(static_cast<size_t>(raw_size));
     const size_t actual=dict_id==0
         ? ZSTD_decompressDCtx(dctx.get(),text.data(),text.size(),region.data(),region.size())
         : ZSTD_decompress_usingDDict(dctx.get(),text.data(),text.size(),region.data(),region.size(),header_ddict(dict_id));
     check(!ZSTD_isError(actual) && actual==text.size(),"头部解压失败");
-    return Json::parse(text);
+    return parse_header_json(text);
 }
 
 std::pair<Json,size_t> header(ByteSpan bytes) {
@@ -404,7 +407,6 @@ static Bytes encode_impl(const Table& table,Json schema,Columns& storage,const E
     std::vector<Bytes> payload;
     header["column_version"]=2;
     encode_columns(columns,storage,std::move(schema),encoding,header,payload);
-    compact_columns(header);
     return assemble(header,payload);
 }
 
@@ -415,11 +417,14 @@ Bytes encode(const Table& table,const Encoding& encoding) {
 Bytes encode(Table&& table,const Encoding& encoding) {
     return encode_impl(table,std::move(table.schema),table.columns,encoding);
 }
-static Table decode_selected(ByteSpan bytes,const std::vector<std::string>* requested) {
+static Table decode_selected(ByteSpan bytes,const std::vector<std::string>* requested,
+                             std::span<ColumnBuffer> output={}) {
     auto [description,offset]=header(bytes);
-    if (description.value("column_version",1)==2 || description.value("codec","")=="predictive")
-        return decode_columns(bytes,description,offset,requested);
     const size_t rows=description.at("rows");
+    for (const auto& dest:output)
+        check(dest.values.size()==rows,"索引行数与载荷不一致");
+    if (description.value("column_version",1)==2 || description.value("codec","")=="predictive")
+        return decode_columns(bytes,description,offset,requested,output);
     Table table;
     table.metadata=description.at("metadata");
     std::map<std::string,Json> descriptors;
@@ -445,7 +450,7 @@ static Table decode_selected(ByteSpan bytes,const std::vector<std::string>* requ
             offset+=size;
             continue;
         }
-        const auto* stream=unpack_stream(bytes,offset,descriptor,rows);
+        const auto* stream=unpack_stream(bytes,offset,{descriptor},rows);
         offset+=size_t(descriptor.at("size"));
         auto& values=table.columns[name];
         values.resize(rows);
@@ -499,7 +504,17 @@ static Table decode_selected(ByteSpan bytes,const std::vector<std::string>* requ
         table.columns.erase(name);
         table.schema.erase(name);
     }
+    for (size_t i=0;i<output.size();++i) {
+        const auto& name=(*requested)[i];
+        const auto& values=table.columns.at(name);
+        std::copy(values.begin(),values.end(),output[i].values.begin());
+        output[i].scale=table.schema.at(name).at("scale");
+    }
     return table;
+}
+void detail::decode_into(ByteSpan bytes,const std::vector<std::string>& requested,std::span<ColumnBuffer> output) {
+    check(requested.size()==output.size(),"投影与输出列数量不一致");
+    decode_selected(bytes,&requested,output);
 }
 Table decode(std::span<const uint8_t> bytes) { return decode_selected(bytes,nullptr); }
 Table decode(std::span<const uint8_t> bytes,const std::vector<std::string>& requested) {

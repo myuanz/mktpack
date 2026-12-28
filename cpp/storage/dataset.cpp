@@ -497,7 +497,6 @@ QueryResult query(const std::filesystem::path& root, const std::string& group,
 
     std::set<std::string> field_set;
     for (const auto& name : names) if (name != "symbol") field_set.insert(name);
-    const std::vector<std::string> data_fields(field_set.begin(), field_set.end());
     field_set.insert("time");
     const std::vector<std::string> boundary_fields(field_set.begin(), field_set.end());
 
@@ -536,12 +535,9 @@ QueryResult query(const std::filesystem::path& root, const std::string& group,
         out.write_slice(boundary_slices[idx].table, boundary_slices[idx].first, boundary_slices[idx].count, row_offsets[idx]);
     boundary_slices.clear();
 
-    if (!data_fields.empty()) {
+    if (!out.fields.empty()) {
         for_each_payload(database.root, entries, middle_indices, [&](size_t idx, std::span<const uint8_t> bytes) {
-            const auto table = decode(bytes, data_fields);
-            if (table.columns.begin()->second.size() != entries[idx].rows)
-                throw std::runtime_error("索引行数与载荷不一致");
-            out.write_slice(table, 0, entries[idx].rows, row_offsets[idx]);
+            out.read_block(bytes, entries[idx].rows, row_offsets[idx]);
         });
     }
     return std::move(out.result);

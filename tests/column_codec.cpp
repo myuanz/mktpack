@@ -1,4 +1,5 @@
 #include "column_codec.hpp"
+#include "../cpp/storage/result.hpp"
 #include "../cpp/storage/store.hpp"
 #include <zstd.h>
 #include <algorithm>
@@ -52,7 +53,7 @@ Values residuals(const Bytes& bytes, const std::string& name = "x") {
             const bool sparse = d.contains("nonzero");
             const auto n = sparse ? 2 * d.at("nonzero").get<size_t>() : count;
             if (!n) return result;
-            const auto* stream = detail::unpack_stream(bytes, offset, d, n);
+            const auto* stream = detail::unpack_stream(bytes, offset, {d}, n);
             const auto factor = d.at("factor").get<uint64_t>();
             for (size_t i = 0, row = 0; i < n;) {
                 row += sparse ? stream[i++] : 1;
@@ -319,7 +320,7 @@ void packing_budgets() {
             packed.describe(spec);
             expect(bytes.size() <= previous, "同一整数流追加试压不应增大载荷");
             expect(mode < 0 || spec.at("mode") == mode, "试压改变了指定的物理排列");
-            const auto* decoded = detail::unpack_stream(bytes, 0, spec, stream.size());
+            const auto* decoded = detail::unpack_stream(bytes, 0, {spec}, stream.size());
             expect(std::equal(stream.begin(), stream.end(), decoded), "不同压缩预算未还原同一整数流");
             previous = bytes.size();
         }
@@ -701,13 +702,36 @@ Bytes with_header(std::span<const uint8_t> region, std::span<const uint8_t> payl
     return bytes;
 }
 
+void compact_columns(Json& header) {
+    auto& streams = header["streams"] = Json::array();
+    for (auto& column : header.at("columns")) {
+        Json stream = Json::array();
+        for (auto key : detail::Stream::fields(column)) {
+            auto it = column.find(key);
+            if (it == column.end()) stream.push_back(nullptr);
+            else {
+                stream.push_back(std::move(*it));
+                column.erase(it);
+            }
+        }
+        while (stream.back().is_null()) stream.erase(stream.end() - 1);
+        column.erase("layout");
+        column.erase("raw_size");
+        streams.push_back(std::move(stream));
+    }
+}
+
 Bytes plain_header(Json header, std::span<const uint8_t> payload) {
-    if (header.value("column_version", 1) == 2) detail::compact_columns(header);
+    if (header.value("column_version", 1) == 2) compact_columns(header);
     const auto text = header.dump();
     return with_header({reinterpret_cast<const uint8_t*>(text.data()), text.size()}, payload);
 }
 
 void compact_header() {
+    expect(detail::parse_header_json(R"({"a":[1],"a":false})").at("a") == false, "重复键取最后一项");
+    std::string nested(1024, '[');
+    nested += "0" + std::string(1024, ']');
+    expect(detail::parse_header_json(nested).dump() == nested, "深层数组解析失败");
     // 基线写出的 v1 预测列，直接固定旧字典帧，避免用待测字典重建。
     Bytes old{
         0x28,0xb5,0x2f,0xfd,0x21,0x01,0x99,0x3d,0x01,0x00,0x50,0x2d,0x31,0x33,0x78,0x64,
@@ -827,6 +851,37 @@ void projection() {
     bytes[bytes.size() - column(info(bytes), "z").at("size").get<size_t>()] ^= 0xff;
     reject([&] { decode(bytes); });
     expect(decode(bytes, {"x"}).columns == Columns{{"x", {11, 12}}}, "纯初值列不需要同行和历史依赖");
+}
+
+void projection_scratch() {
+    auto t = sample({11, 12, 13, 14, 15, 16});
+    t.schema["p"] = {{"type", "integer"}};
+    for (auto p : {Values{8, 7, 6, 5, 4, 3}, Values{2, 3, 2, 3, 4, 3}}) {
+        t.columns["p"] = p;
+        const auto bytes = encode(t, {"x {return x-p} p {return sparse(zigzag(p-p''))}"});
+        expect(decode(bytes, {"x"}).columns.at("x") == t.columns.at("x"), "稀疏依赖残留上一块的值");
+    }
+}
+
+void output_buffers() {
+    auto t = sample({100, 203, -510, 45});
+    t.schema["p"] = t.schema["x"] = {{"type", "real"}, {"scale", 2}};
+    auto out = storage::init_mkp_output(t.schema, {"x", "time", "p", "x"}, 6);
+    for (auto p : {Values{33, 99, 31, 90}, t.columns.at("x")}) {
+        t.columns["p"] = p;
+        const auto bytes = encode(t, {"x {return sparse(zigzag(x-p))}"});
+        reject([&] { out.read_block(bytes, 3, 1); });
+        out.read_block(bytes, 4, 1);
+        for (size_t i = 0; i < out.result.names.size(); ++i) {
+            const auto& name = out.result.names[i];
+            const auto* data = out.result.columns[i].buffers[1].data() + 8;
+            for (size_t j = 0; j < 4; ++j) {
+                const auto x = t.columns.at(name)[j];
+                const auto expected = name == "time" ? x : std::bit_cast<int64_t>(double(x) / 100);
+                expect(!std::memcmp(data + j * 8, &expected, 8), "原地恢复、尺度转换或重复投影错误");
+            }
+        }
+    }
 }
 
 void invalid_block() {
@@ -972,6 +1027,10 @@ void predictive() {
     const auto one = plain_header(single.header, single.payload);
     reject([&] { decode(one); });
     expect(decode(one, {"x"}).columns == Columns{{"x", {77}}}, "存量单行参照列只需 first");
+    single.header["columns"][0]["prediction"]["column"] = "不存在";
+    const auto missing = plain_header(single.header, single.payload);
+    expect(decode(missing, {}).columns.empty(), "空投影无需翻译未选公式");
+    reject([&] { decode(missing, {"x"}); });
 
     Legacy wide(3);
     constexpr int64_t unit = 1'000'000'000'000'000'000;
@@ -1060,6 +1119,8 @@ int main(int argc, char**) {
     schema_cases();
     compact_header();
     projection();
+    projection_scratch();
+    output_buffers();
     invalid_block();
     predictive();
     legacy_ohlc();

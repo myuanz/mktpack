@@ -1,4 +1,6 @@
 #include "result.hpp"
+#include "../core/column_codec.hpp"
+#include <bit>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -8,13 +10,13 @@
 #include <unordered_map>
 #if defined(__linux__)
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace mktpack {
 namespace {
 constexpr size_t kPoolMinBlock = 1ULL * 1024 * 1024;
 constexpr size_t kPoolMaxBytes = 1536ULL * 1024 * 1024;
-constexpr size_t kPoolMaxBlocks = 32;
 
 struct BufferPool {
     struct Block {
@@ -36,6 +38,10 @@ struct BufferPool {
             size_t best = free_list.size();
             for (size_t i = 0; i < free_list.size(); ++i) {
                 const size_t cap = free_list[i].capacity;
+                if (cap == needed) {
+                    best = i;
+                    break;
+                }
                 if (cap >= needed && cap <= needed * 2) {
                     if (best == free_list.size() || cap < free_list[best].capacity) best = i;
                 }
@@ -53,7 +59,10 @@ struct BufferPool {
         uint8_t* ptr = new uint8_t[needed];
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
         if (needed >= 2ULL * 1024 * 1024) {
-            ::madvise(ptr, needed, MADV_HUGEPAGE);
+            // madvise 要求起点页对齐，仅提示完全属于当前缓冲区的页。
+            const size_t page = ::getpagesize();
+            const size_t skip = -reinterpret_cast<uintptr_t>(ptr) % page;
+            ::madvise(ptr + skip, (needed - skip) / page * page, MADV_HUGEPAGE);
         }
 #endif
         return ptr;
@@ -64,8 +73,7 @@ struct BufferPool {
         if (capacity >= kPoolMinBlock && capacity <= kPoolMaxBytes / 2) {
             try {
                 std::lock_guard lock(mu);
-                while (!free_list.empty() &&
-                       (total_bytes + capacity > kPoolMaxBytes || free_list.size() >= kPoolMaxBlocks)) {
+                while (total_bytes + capacity > kPoolMaxBytes) {
                     delete[] free_list.front().ptr;
                     total_bytes -= free_list.front().capacity;
                     free_list.erase(free_list.begin());
@@ -205,9 +213,9 @@ void append_sql_value(ResultColumn& out, size_t row, const Json& value, int scal
 }
 
 MkpOutput init_mkp_output(const Json& schema, std::vector<std::string> names, size_t total_rows) {
-    MkpOutput out{{total_rows, std::move(names), {}}, {}, {}};
+    MkpOutput out{{total_rows, std::move(names), {}}, {}, {}, {}};
     out.result.columns.reserve(out.result.names.size());
-    std::map<std::string, std::vector<TargetSlot>> target_map;
+    std::map<std::string, std::vector<size_t>> target_map;
     for (size_t c = 0; c < out.result.names.size(); ++c) {
         const auto& name = out.result.names[c];
         if (name == "symbol") {
@@ -217,9 +225,12 @@ MkpOutput init_mkp_output(const Json& schema, std::vector<std::string> names, si
         }
         const auto kind = decimal_as_real(schema.at(name).at("type").get<std::string>());
         out.result.columns.push_back(make_column(kind, total_rows, true));
-        target_map[name].push_back({c, kind == "real"});
+        target_map[name].push_back(c);
     }
-    out.targets.assign(target_map.begin(), target_map.end());
+    for (auto& [name, slots] : target_map) {
+        out.fields.push_back(name);
+        out.targets.push_back(std::move(slots));
+    }
     return out;
 }
 
@@ -250,35 +261,43 @@ void MkpOutput::set_symbols(std::span<const std::pair<std::string, size_t>> symb
     }
 }
 
-void MkpOutput::write_slice(const Table& table, size_t slice_first, size_t slice_rows, size_t dst_offset) {
-    if (!slice_rows) return;
-    for (const auto& [name, slots] : targets) {
-        const int64_t* src = table.columns.at(name).data() + slice_first;
-        const int sc = table.schema.at(name).value("scale", 0);
-        for (size_t s = 0; s < slots.size(); ++s) {
-            const auto& slot = slots[s];
-            uint8_t* raw_dst = result.columns[slot.column_index].buffers[1].data();
-            if (s > 0 && slot.as_real == slots[0].as_real) {
-                const uint8_t* first_dst = result.columns[slots[0].column_index].buffers[1].data();
-                std::memcpy(raw_dst + dst_offset * 8, first_dst + dst_offset * 8, slice_rows * 8);
-                continue;
-            }
-            if (slot.as_real) {
-                double* dst = reinterpret_cast<double*>(raw_dst) + dst_offset;
-                if (sc == 0) {
-                    for (size_t r = 0; r < slice_rows; ++r) dst[r] = static_cast<double>(src[r]);
-                } else {
-                    const double div = scale_divisor(sc);
-                    for (size_t r = 0; r < slice_rows; ++r) dst[r] = static_cast<double>(src[r]) / div;
-                }
-            } else if (sc == 0) {
-                std::memcpy(raw_dst + dst_offset * sizeof(int64_t), src, slice_rows * sizeof(int64_t));
-            } else {
-                int64_t* dst = reinterpret_cast<int64_t*>(raw_dst) + dst_offset;
-                for (size_t r = 0; r < slice_rows; ++r) dst[r] = rescale(src[r], sc, 0);
-            }
-        }
+std::span<int64_t> MkpOutput::destination(size_t column, size_t rows, size_t offset) {
+    auto* data = result.columns[column].buffers[1].data();
+    return std::span(reinterpret_cast<int64_t*>(data), result.rows).subspan(offset, rows);
+}
+
+void MkpOutput::write_column(size_t field, std::span<const int64_t> values, int scale, size_t offset) {
+    const auto& slots = targets[field];
+    auto dst = destination(slots.front(), values.size(), offset);
+    if (result.columns[slots.front()].type == "real") {
+        const double divisor = scale_divisor(scale);
+        for (size_t r = 0; r < values.size(); ++r)
+            dst[r] = std::bit_cast<int64_t>(static_cast<double>(values[r]) / divisor);
+    } else if (scale) {
+        for (size_t r = 0; r < values.size(); ++r) dst[r] = rescale(values[r], scale, 0);
+    } else if (values.data() != dst.data()) {
+        std::copy(values.begin(), values.end(), dst.begin());
     }
+    for (size_t i = 1; i < slots.size(); ++i)
+        std::copy(dst.begin(), dst.end(), destination(slots[i], dst.size(), offset).begin());
+}
+
+void MkpOutput::write_slice(const Table& table, size_t first, size_t rows, size_t offset) {
+    if (!rows) return;
+    for (size_t i = 0; i < fields.size(); ++i) {
+        const auto src = std::span(table.columns.at(fields[i])).subspan(first, rows);
+        write_column(i, src, table.schema.at(fields[i]).value("scale", 0), offset);
+    }
+}
+
+void MkpOutput::read_block(std::span<const uint8_t> bytes, size_t rows, size_t offset) {
+    std::vector<detail::ColumnBuffer> buffers;
+    buffers.reserve(fields.size());
+    for (const auto& slots : targets) buffers.push_back({destination(slots.front(), rows, offset)});
+    detail::decode_into(bytes, fields, buffers);
+    // 预测依赖定点整数，整块恢复后才可原地转为浮点并复制重复投影。
+    for (size_t i = 0; i < fields.size(); ++i)
+        write_column(i, buffers[i].values, buffers[i].scale, offset);
 }
 
 QueryResult single_file_result(const Table& table, const Json& schema, std::vector<std::string> names) {

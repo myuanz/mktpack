@@ -34,6 +34,21 @@ CPMAddPackage(
 )
 
 CPMAddPackage(
+  NAME yyjson
+  VERSION 0.13.0
+  URL https://codeload.github.com/ibireme/yyjson/tar.gz/refs/tags/0.13.0
+  URL_HASH SHA256=34e0f62a2bc11ab20d601e8ca1cc2b2079503aa45119a19133d89d19b94a0fae
+  DOWNLOAD_ONLY YES
+)
+add_library(mktpack_json OBJECT "${yyjson_SOURCE_DIR}/src/yyjson.c")
+target_include_directories(mktpack_json SYSTEM PUBLIC "${yyjson_SOURCE_DIR}/src")
+target_compile_definitions(mktpack_json PUBLIC YYJSON_DISABLE_WRITER=1 YYJSON_DISABLE_FILE=1
+  YYJSON_DISABLE_INCR_READER=1 YYJSON_DISABLE_UTILS=1 YYJSON_DISABLE_NON_STANDARD=1 YYJSON_DISABLE_FAST_FP_CONV=1)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(mktpack_json PRIVATE -Os)
+endif()
+
+CPMAddPackage(
   NAME sqlite
   VERSION 3.54.1
   URL https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip

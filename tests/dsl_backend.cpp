@@ -233,7 +233,7 @@ void integer_planes() {
                 if (mode == 1) expect(descriptor.at("raw_size") == rows * ((bits + 7) / 8), "字节平面数量错误");
                 for (auto backend : {"interpreter", "auto"}) {
                     select_backend(backend);
-                    const auto* data = detail::unpack_stream(packed.payload, 0, descriptor, rows);
+                    const auto* data = detail::unpack_stream(packed.payload, 0, {descriptor}, rows);
                     expect(std::equal(values.begin(), values.end(), data), "整数排列还原错误");
                 }
             }

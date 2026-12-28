@@ -7,7 +7,7 @@ namespace {
 using Values = std::vector<int64_t>;
 using Wide = __int128;
 
-void encode_ratio(Values& values, std::span<const int64_t> volume, int volume_scale, Json& d, Bytes& payload, SearchBudget budget) {
+void encode_ratio(Values& values, std::span<const int64_t> volume, int volume_scale, Json& d, Json& fields, Bytes& payload, SearchBudget budget) {
     const int scale = d.at("scale");
     const auto common = std::max(scale, volume_scale);
     check(volume_scale + 3 <= 18, "比例恢复精度超出18位");
@@ -20,18 +20,17 @@ void encode_ratio(Values& values, std::span<const int64_t> volume, int volume_sc
         // 其他公式引用比例列时，写入与读取必须看到相同的量化值。
         values[i] = checked(Wide(volume[i]) * stream[i]);
     }
-    d["layout"] = "ratio_1000";
     d["type"] = "real";
     d["scale"] = volume_scale + 3;
-    if (!stream.empty()) {
+    if (stream.empty()) fields = Json::array({0});
+    else {
         auto best = pack(stream, -1, budget);
         for (auto& q : stream) q = zz(int64_t(q) - 500);
         auto centered = pack(stream, -1, budget);
-        if (centered.payload.size() < best.payload.size()) {
-            d["centered"] = true;
-            best = std::move(centered);
-        }
-        best.describe(d);
+        const bool center = centered.payload.size() < best.payload.size();
+        if (center) best = std::move(centered);
+        fields = Stream::create(best);
+        if (center) Stream::field(fields, "centered") = true;
         payload = std::move(best.payload);
     }
 }
@@ -44,11 +43,7 @@ bool has_ohlc(const ColumnViews& columns) {
 // 存量预测与新块的默认策略共用正向公式。按列序号绑定，外部列名无需是 DSL 标识符。
 struct Predictions {
     const Json& columns;
-    std::map<std::string, size_t> ids;
-
-    explicit Predictions(const Json& descriptions) : columns(descriptions) {
-        for (size_t i = 0; i < descriptions.size(); ++i) ids.emplace(descriptions[i].at("name"), i);
-    }
+    const ColumnIds& ids;
 
     std::string ref(const std::string& name) const { return "c" + std::to_string(ids.at(name)); }
 
@@ -132,56 +127,53 @@ void prepare_columns(ColumnViews& columns, Columns& storage, Json& schema, Json&
             scale = std::max(scale, schema.at(name).value("scale", 0));
         for (auto name : {"open", "close", "high", "low"}) align(name, scale);
     }
-    for (auto& [name, values] : columns) {
-        const auto& spec = schema.at(name);
-        Json d{{"name", name}, {"type", decimal_as_real(spec.at("type"))},
-               {"scale", spec.value("scale", 0)}, {"size", 0}};
-        for (auto key : {"scale_group", "prediction"}) if (spec.contains(key)) d[key] = spec.at(key);
-        payload.emplace_back();
+    auto& streams = header["streams"] = Json::array();
+    auto& descriptions = header.at("columns");
+    streams.get_ref<Json::array_t&>().resize(columns.size());
+    descriptions.get_ref<Json::array_t&>().reserve(columns.size());
+    payload.resize(columns.size());
+    for (const auto& [name, values] : columns) {
+        auto& spec = schema.at(name);
+        Json d;
+        d["name"] = name;
+        d["type"] = decimal_as_real(spec.at("type"));
+        d["scale"] = spec.value("scale", 0);
+        for (auto key : {"scale_group", "prediction"})
+            if (auto it = spec.find(key); it != spec.end()) d[key] = std::move(*it);
+        const auto id = descriptions.size();
         if (spec.value("encoding", "") == "ratio_1000") {
             const std::string reference = spec.at("reference");
             const auto& ref = schema.at(reference);
             check(ref.value("encoding", "") != "ratio_1000", "比例列需要无损参照列");
             d["reference"] = reference;
-            encode_ratio(edit(name), columns.at(reference), ref.value("scale", 0), d, payload.back(), budget);
+            encode_ratio(edit(name), columns.at(reference), ref.value("scale", 0), d, streams[id], payload[id], budget);
             header["metadata"]["lossy_columns"][name] = {{"reference", reference}, {"ratio_step", 0.001}};
         }
-        header["columns"].push_back(std::move(d));
+        descriptions.push_back(std::move(d));
     }
 }
 
-std::string predictive_program(Json& descriptions) {
-    for (auto& d : descriptions) {
-        if (!d.contains("scale")) d["scale"] = 0;
-        check(d.at("scale").get<unsigned>() <= 18, "小数位数必须在0至18之间");
+std::string predictive_target(Json& descriptions, const ColumnIds& ids, size_t column) {
+    auto& d = descriptions[column];
+    const auto x = "c" + std::to_string(column);
+    const std::string kind = d.at("transform");
+    if (kind == "constant" || kind == "changes") {
+        d["nonzero"] = kind == "constant" ? 0 : d.at("changes").get<size_t>();
+        if (kind == "constant") d["factor"] = 1;
+        return x + "{return sparse(zigzag(gcd(" + x + "-" + x + "')))}";
     }
-    const Predictions predictions(descriptions);
-    std::string program;
-    for (auto& d : descriptions) {
-        const auto x = predictions.ref(d.at("name"));
-        const std::string kind = d.at("transform");
-        d["layout"] = "integer";
-        if (kind == "constant" || kind == "changes") {
-            d["nonzero"] = kind == "constant" ? 0 : d.at("changes").get<size_t>();
-            if (kind == "constant") d["factor"] = 1;
-            program += x + "{return sparse(zigzag(gcd(" + x + "-" + x + "')))}\n";
-            continue;
-        }
-        if (kind == "reference") {
-            check(predictions.scale(d.at("prediction").at("column")) == d.at("scale"), "参照列小数尺度不一致");
-        }
-        if (kind == "trade_value")
-            d["parameters"]["multiplier"] = d.at("prediction").value("multiplier", int64_t(1));
-        program += x + "{return gcd(" + predictions.residual(x, d, kind, true) + ")}\n";
-    }
-    return program;
+    const Predictions predictions{descriptions, ids};
+    if (kind == "reference")
+        check(predictions.scale(d.at("prediction").at("column")) == d.at("scale"), "参照列小数尺度不一致");
+    if (kind == "trade_value")
+        d["parameters"]["multiplier"] = d.at("prediction").value("multiplier", int64_t(1));
+    return x + "{return gcd(" + predictions.residual(x, d, kind, true) + ")}";
 }
 
-Encoding schema_encoding(const ColumnViews& columns, Json& descriptions, const std::vector<bool>& specified,
-                         std::vector<bool>& constants) {
+Encoding schema_encoding(const ColumnViews& columns, Json& descriptions, const ColumnIds& ids,
+                         const std::vector<bool>& specified, std::vector<bool>& constants) {
     Encoding result;
-    const Predictions predictions(descriptions);
-    const auto& ids = predictions.ids;
+    const Predictions predictions{descriptions, ids};
     const bool ohlc = has_ohlc(columns);
     if (ohlc && !(specified[ids.at("high")] && specified[ids.at("low")])) {
         const auto& open = columns.at("open");
@@ -206,7 +198,7 @@ Encoding schema_encoding(const ColumnViews& columns, Json& descriptions, const s
     bool uses_delta = false;
     for (size_t i = 0; i < descriptions.size(); ++i) {
         auto& d = descriptions[i];
-        if (d.contains("layout")) continue;
+        if (d.contains("reference")) continue;
         const std::string name = d.at("name");
         const auto& values = columns.at(name);
         constants[i] = std::adjacent_find(values.begin(), values.end(), std::not_equal_to<>()) == values.end();

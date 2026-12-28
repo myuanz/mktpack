@@ -21,7 +21,9 @@ int main() {
         table.schema[name]={{"type",name=="time"?"timestamp":"decimal"},{"scale",name=="time"?0:2}};
     }
     table.metadata={{"symbol","BTCUSDT"}};
+    table.metadata["备注"]={std::string("a\0b",3),UINT64_MAX,INT64_MIN,0.001,true,nullptr,Json::object()};
     const auto encoded_table=encode(table);
+    expect(decode(encoded_table).metadata.dump()==table.metadata.dump(),"头部元数据类型或值变化");
     expect(info(encoded_table)["columns"][0]["type"]=="real","新编码应将旧 decimal 升级为 real");
     expect(decode(encoded_table).columns==table.columns,"往返失败");
     auto combined=merge({table,table});
