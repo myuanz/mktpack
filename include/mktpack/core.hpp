@@ -17,7 +17,12 @@ inline std::filesystem::path utf8_path(std::string_view text) {
 }
 using Json=nlohmann::json;
 using Columns=std::map<std::string,std::vector<int64_t>>;
-struct Table { Columns columns; Json schema=Json::object(); Json metadata=Json::object(); };
+struct Table {
+    Columns columns;
+    Json schema=Json::object();
+    Json metadata=Json::object();
+    std::string symbol;
+};
 // 选中路径按从外到内、从左到右的顺序指定分支，编号从 0 起，共享节点只填一次。
 // 指定的前缀固定，余下分支按预算选择。
 struct ColumnEncoding {

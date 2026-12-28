@@ -85,7 +85,7 @@ struct Predictions {
                 const int diff = trade_scale_diff(d);
                 if (diff < 0) amount += "*1" + std::string(-diff, '0');
                 for (int n = diff; n > 0; n -= 18) amount += "/1" + std::string(std::min(18, n), '0');
-            } else amount = "trunc(" + amount + "," + std::to_string(d.at("scale").get<int>()) + ")";
+            } else amount = "trunc(" + amount + ",scaleof(" + x + "))";
             return x + "-" + x + "'-" + amount;
         }
         throw std::runtime_error("未知列预测：" + kind);
@@ -147,7 +147,6 @@ void prepare_columns(ColumnViews& columns, Columns& storage, Json& schema, Json&
             check(ref.value("encoding", "") != "ratio_1000", "比例列需要无损参照列");
             d["reference"] = reference;
             encode_ratio(edit(name), columns.at(reference), ref.value("scale", 0), d, streams[id], payload[id], budget);
-            header["metadata"]["lossy_columns"][name] = {{"reference", reference}, {"ratio_step", 0.001}};
         }
         descriptions.push_back(std::move(d));
     }
@@ -205,10 +204,6 @@ Encoding schema_encoding(const ColumnViews& columns, Json& descriptions, const C
         if (specified[i]) continue;
         const auto x = predictions.ref(name);
         const auto delta = x + "-" + x + "'";
-        if (constants[i]) {
-            result.program += x + "{return sparse(zigzag(" + delta + "))}\n";
-            continue;
-        }
         if (d.contains("scale_group")) d["factor"] = factors.at(d.at("scale_group"));
         std::string parameters;
         std::string residual = delta;
@@ -218,7 +213,7 @@ Encoding schema_encoding(const ColumnViews& columns, Json& descriptions, const C
             residual = predictions.residual(x, d, kind, false);
             if (kind == "trade_value") {
                 if (p.contains("multiplier")) result.columns[name].parameters["multiplier"] = p.at("multiplier");
-                else parameters = "@multiplier=median(round((" + delta + ")/(" + predictions.trade_value(p) + "))) ";
+                parameters = "@multiplier=median(round((" + delta + ")/(" + predictions.trade_value(p) + "))) ";
             }
         } else if (ohlc && name == "open") residual = x + "-" + predictions.ref("close") + "'";
         else if (ohlc && name == "high") residual = x + "-max(" + predictions.ref("open") + "," + predictions.ref("close") + ")";

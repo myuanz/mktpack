@@ -80,7 +80,7 @@ from mktpack import raw
 # 单文件读写与头部检查
 file_info = raw.info("sample.mkp")  # 仅读取文件头（版本、行数、列编码与统计）
 table = raw.read("sample.mkp")
-raw.write("sample.mkp", table, schema=schema, metadata=metadata, lossy_taker=False)
+raw.write("sample.mkp", table, schema=schema, lossy_taker=False)
 
 # 数据集元数据、校验、打包、增量升级与热卷归档
 mktpack.meta("data/binance")

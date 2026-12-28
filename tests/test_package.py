@@ -47,7 +47,8 @@ def add_file(root, db, group, symbol, period, times, values=None, *, lossy=False
     else:
         columns.update({key: [Decimal(v) for v in numbers] for key, numbers in quantities.items()})
     relative = f'{group}/{symbol}/{period}.mkp'
-    raw.write(root / relative, pa.table(columns), metadata={'group': group, 'symbol': symbol}, lossy_taker=lossy)
+    columns['symbol'] = [symbol] * len(times)
+    raw.write(root / relative, pa.table(columns), lossy_taker=lossy)
     h = raw.info(root / relative)
     db.execute('INSERT OR IGNORE INTO __group__(name,kind) VALUES (?, ?)', (group, 'timeseries'))
     schema = json.loads(db.execute('SELECT schema FROM __group__ WHERE name=?', (group,)).fetchone()[0])
@@ -117,6 +118,19 @@ def payloads(root):
     return result
 
 
+def column_frames(data: bytes) -> bytes:
+    if data.startswith(b'MKP'):
+        offset = 12 + int.from_bytes(data[8:12], 'little')
+    else:
+        length = 0
+        for i, byte in enumerate(data):
+            length |= (byte & 127) << (7 * i)
+            if byte < 128:
+                offset = i + 1 + (length >> 1)
+                break
+    return data[offset:]
+
+
 @pytest.mark.parametrize('selection', [{}, {'start': 20240102, 'end': 20260201}])
 @pytest.mark.parametrize('packed', [False, True])
 def test_parallel_package_matches_serial(source, tmp_path, selection, packed):
@@ -161,7 +175,15 @@ def test_package_volumes_repack_and_index_path(source, tmp_path):
         assert copied.execute('PRAGMA application_id').fetchone()[0] == 0x4d4b5450
     assert db.execute('SELECT count(*) FROM __binance_datavision_files__').fetchone()[0] == 1
     frames = payloads(destination)
-    assert frames['kline/BTCUSDT/2024.mkp'] == (root / 'kline/BTCUSDT/2024.mkp').read_bytes()
+    path = 'kline/BTCUSDT/2024.mkp'
+    assert not frames[path].startswith(b'MKP')
+    assert column_frames(frames[path]) == column_frames((root / path).read_bytes())
+    with closing(sqlite3.connect(destination / 'mkt.sqlite')) as index:
+        counts = index.execute('SELECT g.name, count(*) FROM __mkp_program__ p '
+                               'JOIN __group__ g ON g.id=p.group_id GROUP BY g.name').fetchall()
+        assert dict(counts) == {'kline': 1, 'oi': 1}
+        assert index.execute('SELECT count(program_id), count(metadata_id) FROM __timefile__').fetchone() == (6, 0)
+        assert index.execute('SELECT count(*) FROM __mkp_metadata__').fetchone() == (0,)
     merged = mktpack.open(destination)['kline'].read(symbol='BTCUSDT', start='2025-01-01', end='2026-01-01')
     assert merged['value'].to_pylist() == [1.23, 2.345, 3.456]
     repacked = tmp_path / 'repacked'
@@ -208,7 +230,7 @@ def test_read_after_volume_replacement(source, tmp_path):
     volume = packed / 'mkt.data.1'
     mkp = root / 'oi/BTCUSDT/2024.mkp'
     times = raw.read(mkp)['time']
-    raw.write(mkp, pa.table({'time': times, 'value': [Decimal('13')]}), metadata={'group': 'oi', 'symbol': 'BTCUSDT'})
+    raw.write(mkp, pa.table({'time': times, 'value': [Decimal('13')], 'symbol': ['BTCUSDT']}))
     run_package(root, tmp_path / 'new', groups=['oi'])
     replacement = tmp_path / 'new/mkt.data.1'
     # 同名、同大小、同修改时间，只有文件身份改变。
@@ -227,7 +249,7 @@ def test_failed_read_releases_volume_lock(source, tmp_path):
     with closing(sqlite3.connect(volume)) as db:
         db.execute("UPDATE blob SET bytes=x'00'")
         db.commit()
-    with pytest.raises(RuntimeError, match='文件标识错误'):
+    with pytest.raises(RuntimeError, match='块参数截断'):
         group.read()
     # POSIX 文件锁按进程持有，需要从另一个进程申请独占锁。
     subprocess.run([sys.executable, '-c',
@@ -298,8 +320,8 @@ def test_cold_volume_rollover_preserves_entries(source, tmp_path):
     result = run_package(root, destination, max_file_size=limit)
     assert result['volumes'] == 2
     assert all(p.stat().st_size <= limit for p in destination.glob('mkt.data.*'))
-    assert payloads(destination) == {
-        p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob('*.mkp')
+    assert {path: column_frames(data) for path, data in payloads(destination).items()} == {
+        p.relative_to(root).as_posix(): column_frames(p.read_bytes()) for p in root.rglob('*.mkp')
     }
 
 
@@ -428,7 +450,10 @@ def test_real_dataset_package(tmp_path, real_dataset):
     for relative, data in payloads(destination).items():
         path = root / relative
         if path.is_file():
-            assert data == path.read_bytes()
+            if data.startswith(b'MKP'):
+                assert data == path.read_bytes()
+            else:
+                assert column_frames(data) == column_frames(path.read_bytes())
     check_package(destination)
     selected = tmp_path / 'real-selected'
     run_package(destination, selected, groups=['kline'], symbols=['BTCUSDT', 'DOGEUSDT'], start=20251215, end=20260201, max_file_size=8*1024*1024)

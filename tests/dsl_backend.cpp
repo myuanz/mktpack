@@ -25,7 +25,7 @@ Backend select_backend(const char* name) {
 
 Table sample(size_t n, int64_t initial) {
     Table table;
-    table.metadata = {{"symbol", "TEST"}};
+    table.symbol = "TEST";
     for (auto name : {"time", "a", "b", "c", "d", "p", "v", "x", "amount", "wide", "deep", "q1", "q2", "p1", "p2"}) {
         auto& values = table.columns[name];
         table.schema[name] = {{"type", "integer"}};
@@ -114,7 +114,7 @@ void differential(size_t rows, int64_t k, bool reuse = false) {
         execution_stats = {};
         const auto output = decode(bytes);
         expect(output.columns == table.columns && output.schema == reference.schema &&
-               output.metadata == reference.metadata, "整表恢复不同");
+               output.symbol == reference.symbol && output.metadata == reference.metadata, "整表恢复不同");
         check_runs(mode, rows, true);
         if (reuse) expect(!execution_stats.compilations, "更换参数与输入后解码未复用");
         execution_stats = {};

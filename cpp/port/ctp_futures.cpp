@@ -462,7 +462,7 @@ struct DayBlock {
     }
     Table finish(const std::vector<Field>& fields,int day) {
         Table t;
-        t.metadata={{"group","tick"},{"symbol",contract.name}};
+        t.symbol=contract.name;
         t.schema=schema(fields,contract.multiplier);
         const auto& times=columns[0].data;
         std::vector<size_t> order;
@@ -765,13 +765,14 @@ class TickWriter {
         symbol_keys.emplace(symbol,id);
         return id;
     }
-    int64_t publish(const EncodedBlock& block,int day,std::optional<int64_t> volume,Json& logical) {
+    int64_t publish(const EncodedBlock& block,int day,std::optional<int64_t> volume,Json& logical,storage::BlockIds ids={}) {
         auto timer=profile.scope(Stage::publish_index);
-        Statement target(db,"INSERT INTO __timefile__(group_id,symbol_id,period,first_time,last_time,rows,volume_id) "
-                            "VALUES(?,?,?,?,?,?,?)");
+        Statement target(db,"INSERT INTO __timefile__(group_id,symbol_id,period,first_time,last_time,rows,volume_id,program_id,metadata_id) "
+                            "VALUES(?,?,?,?,?,?,?,?,?)");
         target.integer(1,group);target.integer(2,symbol_id(block.symbol));target.integer(3,day);
         target.integer(4,block.first);target.integer(5,block.last);target.integer(6,block.rows);
         if(volume)target.integer(7,*volume);
+        ids.bind(target,8);
         target.next();
         for(size_t i=0;i<names.size();++i) {
             auto& scale=logical.at(names[i].name).at("scale");
@@ -839,10 +840,12 @@ class TickWriter {
                 const auto volume=volume_id(db,path);
                 Statement insert(db,"INSERT INTO ctp_volume.blob(id,bytes) VALUES(?,?)");
                 for(const auto& [day,block]:days) {
-                    const auto id=publish(*block,day,volume,logical);
-                    insert_blob(insert,id,block->bytes);
+                    auto bytes=block->bytes;
+                    const auto ids=storage::share_block(db,group,bytes);
+                    const auto id=publish(*block,day,volume,logical,ids);
+                    insert_blob(insert,id,bytes);
                     profile.count(Counter::bulk_days);
-                    profile.count(Counter::bulk_bytes,block->bytes.size());
+                    profile.count(Counter::bulk_bytes,bytes.size());
                 }
             });
         });
@@ -983,7 +986,7 @@ int64_t volume_id(Database& db,const std::string& path) {
     return insert.integer(0);
 }
 
-void archive_month(Database& db,Profile& profile,const std::string& path,const std::vector<StoredDay>& days) {
+void archive_month(Database& db,int64_t group,Profile& profile,const std::string& path,const std::vector<StoredDay>& days) {
     auto total=profile.scope(Stage::month_total);
     profile.count(Counter::month_days,days.size());
     std::vector<fs::path> loose;
@@ -994,7 +997,7 @@ void archive_month(Database& db,Profile& profile,const std::string& path,const s
             db.exec("CREATE TABLE IF NOT EXISTS ctp_volume.blob(id INTEGER PRIMARY KEY,bytes BLOB NOT NULL)");
             Statement insert(db,"INSERT INTO ctp_volume.blob(id,bytes) VALUES(?,?)");
             const auto volume=volume_id(db,path);
-            Statement update(db,"UPDATE __timefile__ SET volume_id=? WHERE id=? AND volume_id IS NULL");
+            Statement update(db,"UPDATE __timefile__ SET volume_id=?,program_id=?,metadata_id=? WHERE id=? AND volume_id IS NULL");
             for(const auto& day:days) {
                 const auto& source=loose.emplace_back(db.root/"tick"/day.symbol/(std::to_string(day.period)+".mkp"));
                 auto bytes=[&] {
@@ -1002,9 +1005,10 @@ void archive_month(Database& db,Profile& profile,const std::string& path,const s
                     return read_file_bytes(source);
                 }();
                 profile.count(Counter::month_read_bytes,bytes.size());
+                const auto ids=storage::share_block(db,group,bytes);
                 {auto timer=profile.scope(Stage::month_insert);insert_blob(insert,day.id,bytes);}
                 profile.count(Counter::month_write_bytes,bytes.size());
-                update.integer(1,volume);update.integer(2,day.id);update.next();sqlite3_reset(update.statement);
+                update.integer(1,volume);ids.bind(update,2);update.integer(4,day.id);update.next();sqlite3_reset(update.statement);
             }
             auto timer=profile.scope(Stage::month_commit);
             db.exec("COMMIT");
@@ -1108,7 +1112,7 @@ void compact_volumes(Database& db,Profile& profile,const Catalog& catalog,int to
     }
     for(const auto& [key,days]:months) {
         const auto& [symbol,month]=key;
-        archive_month(db,profile,tick_volume(symbol,month),days);
+        archive_month(db,group,profile,tick_volume(symbol,month),days);
     }
 
     std::set<std::pair<std::string,int>> years;

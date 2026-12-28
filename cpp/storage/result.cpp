@@ -290,11 +290,15 @@ void MkpOutput::write_slice(const Table& table, size_t first, size_t rows, size_
     }
 }
 
-void MkpOutput::read_block(std::span<const uint8_t> bytes, size_t rows, size_t offset) {
+void MkpOutput::read_block(std::span<const uint8_t> bytes, Json* program, size_t rows, size_t offset) {
     std::vector<detail::ColumnBuffer> buffers;
     buffers.reserve(fields.size());
     for (const auto& slots : targets) buffers.push_back({destination(slots.front(), rows, offset)});
-    detail::decode_into(bytes, fields, buffers);
+    if (program) {
+        (*program)["rows"] = rows;
+        const auto start = detail::unpack_block(*program, bytes);
+        detail::decode_columns(bytes, *program, start, &fields, buffers);
+    } else detail::decode_into(bytes, fields, buffers);
     // 预测依赖定点整数，整块恢复后才可原地转为浮点并复制重复投影。
     for (size_t i = 0; i < fields.size(); ++i)
         write_column(i, buffers[i].values, buffers[i].scale, offset);
@@ -304,7 +308,7 @@ QueryResult single_file_result(const Table& table, const Json& schema, std::vect
     const size_t rows = table.columns.at("time").size();
     auto out = init_mkp_output(schema, std::move(names), rows);
     if (rows) {
-        const std::pair<std::string, size_t> run{table.metadata.value("symbol", ""), rows};
+        const std::pair<std::string, size_t> run{table.symbol, rows};
         out.set_symbols(std::span(&run, 1));
         out.write_slice(table, 0, rows, 0);
     }

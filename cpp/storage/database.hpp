@@ -63,6 +63,11 @@ inline std::string identifier(const std::string& name) {
     return result+'"';
 }
 
+inline bool has_programs(Database& db) {
+    return sqlite3_table_column_metadata(db.db, "main", "__timefile__", "program_id",
+                                         nullptr, nullptr, nullptr, nullptr, nullptr) == SQLITE_OK;
+}
+
 inline void create_index(Database& db) {
     db.exec("CREATE TABLE IF NOT EXISTS __meta__(key TEXT PRIMARY KEY,value TEXT NOT NULL) WITHOUT ROWID;"
             "CREATE TABLE IF NOT EXISTS __group__(id INTEGER PRIMARY KEY,name TEXT UNIQUE,kind TEXT,schema TEXT NOT NULL DEFAULT '{}',"
@@ -70,8 +75,14 @@ inline void create_index(Database& db) {
             "time_column TEXT NOT NULL DEFAULT 'time',symbol_column TEXT NOT NULL DEFAULT 'symbol_id');"
             "CREATE TABLE IF NOT EXISTS __symbols__(id INTEGER PRIMARY KEY,name TEXT UNIQUE);"
             "CREATE TABLE IF NOT EXISTS __volumes__(id INTEGER PRIMARY KEY,path TEXT NOT NULL UNIQUE);"
-            "CREATE TABLE IF NOT EXISTS __timefile__(id INTEGER PRIMARY KEY,group_id INTEGER NOT NULL,symbol_id INTEGER NOT NULL,period INTEGER NOT NULL,first_time INTEGER NOT NULL,last_time INTEGER NOT NULL,rows INTEGER NOT NULL,volume_id INTEGER,UNIQUE(group_id,symbol_id,period));"
+            "CREATE TABLE IF NOT EXISTS __timefile__(id INTEGER PRIMARY KEY,group_id INTEGER NOT NULL,symbol_id INTEGER NOT NULL,period INTEGER NOT NULL,first_time INTEGER NOT NULL,last_time INTEGER NOT NULL,rows INTEGER NOT NULL,volume_id INTEGER,program_id INTEGER,metadata_id INTEGER,UNIQUE(group_id,symbol_id,period));"
+            "CREATE TABLE IF NOT EXISTS __mkp_program__(id INTEGER PRIMARY KEY,group_id INTEGER NOT NULL,"
+            "columns TEXT NOT NULL,source TEXT NOT NULL,defaults TEXT NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS __mkp_metadata__(id INTEGER PRIMARY KEY,attrs TEXT NOT NULL UNIQUE);"
             "CREATE TABLE IF NOT EXISTS __sqlite_partitions__(group_id INTEGER,start INTEGER,end INTEGER,volume_id INTEGER,rows INTEGER,first_time INTEGER,last_time INTEGER,PRIMARY KEY(group_id,start)) WITHOUT ROWID;");
+    if (!has_programs(db))
+        db.exec("ALTER TABLE __timefile__ ADD COLUMN program_id INTEGER;"
+                "ALTER TABLE __timefile__ ADD COLUMN metadata_id INTEGER");
 }
 
 inline int64_t symbol_id(Database& db,const std::string& symbol) {

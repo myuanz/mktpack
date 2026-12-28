@@ -1,6 +1,6 @@
 #pragma once
 #include <mktpack/storage.hpp>
-#include "database.hpp"
+#include "mkp.hpp"
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -25,6 +25,7 @@ struct TimefileEntry {
     int64_t rows = 0;
     std::optional<int64_t> volume_id;
     std::string volume_path;
+    BlockIds ids;
 };
 
 bool is_packed(Database& db);
@@ -87,6 +88,7 @@ public:
 // 打包库写入单个 hot.data 或直接追加到末尾 mkt.data.N。
 class PayloadStore {
     Database& db_;
+    Programs programs_{db_};
     bool packed_ = false;
     bool needs_prune_ = false;
     std::optional<uint64_t> volume_limit_;
@@ -123,13 +125,13 @@ public:
 
     std::vector<TimefileEntry> list(int64_t group_id, int64_t symbol_id);
     bool exists(int64_t file_id);
-    std::vector<uint8_t> read(const TimefileEntry& entry, const std::string& group, const std::string& symbol);
+    Table read(const TimefileEntry& entry, const std::string& group, const std::string& symbol);
 
     // 写入或覆盖 MKP 载荷并更新 __timefile__。
     int64_t write_blob(int64_t group_id, const std::string& group,
                        int64_t symbol_id, const std::string& symbol,
                        int period, int64_t first_time, int64_t last_time, int64_t rows,
-                       std::span<const uint8_t> bytes);
+                       std::vector<uint8_t> bytes, BlockIds ids = {});
 
     // 热卷的旧 BLOB 在整批索引提交后由 prune_hot_volumes 统一回收。
     void erase(const TimefileEntry& entry, const std::string& group, const std::string& symbol,

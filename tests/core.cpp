@@ -20,10 +20,10 @@ int main() {
     for (const auto& [name,values]:table.columns) {
         table.schema[name]={{"type",name=="time"?"timestamp":"decimal"},{"scale",name=="time"?0:2}};
     }
-    table.metadata={{"symbol","BTCUSDT"}};
+    table.symbol="BTCUSDT";
     table.metadata["备注"]={std::string("a\0b",3),UINT64_MAX,INT64_MIN,0.001,true,nullptr,Json::object()};
     const auto encoded_table=encode(table);
-    expect(decode(encoded_table).metadata.dump()==table.metadata.dump(),"头部元数据类型或值变化");
+    expect(decode(encoded_table).symbol==table.symbol && decode(encoded_table).metadata.dump()==table.metadata.dump(),"头部元数据类型或值变化");
     expect(info(encoded_table)["columns"][0]["type"]=="real","新编码应将旧 decimal 升级为 real");
     expect(decode(encoded_table).columns==table.columns,"往返失败");
     auto combined=merge({table,table});
@@ -61,7 +61,7 @@ int main() {
                  {"price",{100,110,110,0}},{"p1",{1050,950,1040,0}},{"p2",{95,90,95,0}},
                  {"q1",{8,9,10,0}},{"q2",{7,5,11,0}},{"volume",{5,6,9,9}},{"amount",{500,610,940,940}},
                  {"bounds",{INT64_MIN,INT64_MAX,0,0}}};
-    day.metadata={{"symbol","X2610"}};
+    day.symbol="X2610";
     for (const auto& [name,values]:day.columns) day.schema[name]={{"type",name=="time"?"timestamp":"integer"}};
     for (const auto& name:{"price","p1","p2"}) day.schema[name]={{"type","decimal"},{"scale_group","quotes"},{"scale",1}};
     day.schema["p1"]["scale"]=2;

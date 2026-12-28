@@ -182,6 +182,8 @@ class Binder {
             if (!id && token.text == "adaptive") id = adaptive_id;
             if (id) {
                 if (expr.args.size() != bindings[*id].arity) fail(token, "策略参数个数错误");
+            } else if (token.text == "scaleof") {
+                if (expr.args.size() != 1) fail(token, "scaleof 需要一个参数");
             } else if (const auto op = builtin(token.text)) {
                 if (expr.args.size() != arity(*op)) fail(token, "函数参数个数错误");
             } else {
@@ -503,6 +505,12 @@ class Compiler {
         args.reserve(expr.args.size());
         for (const auto& arg : expr.args) args.push_back(expression(bound, arg, locals));
         if (expr.kind == E::Call) {
+            if (ref == bound.references.end() && token.text == "scaleof") {
+                const auto scale = node(args[0]).type.scale;
+                auto result = emit(Op::Literal, {Kind::Integer}, token.at);
+                program.nodes[result.node].literal = scale;
+                return result;
+            }
             if (ref == bound.references.end()) return builtin_call(*builtin(token.text), token, std::move(args));
             const auto& callee = bound.strategies.at(ref->second);
             if (ref->second == bound.adaptive_id) library_call = token.at;

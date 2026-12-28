@@ -338,7 +338,7 @@ void PayloadStore::close_readonly() {
 
 std::vector<TimefileEntry> PayloadStore::list(int64_t group_id, int64_t symbol_id) {
     Statement q(db_, "SELECT f.id,f.group_id,f.symbol_id,f.period,f.first_time,f.last_time,f.rows,"
-                     "f.volume_id,coalesce(v.path,'') "
+                     "f.volume_id,coalesce(v.path,'')," + block_fields(db_) + " "
                      "FROM __timefile__ f LEFT JOIN __volumes__ v ON v.id=f.volume_id "
                      "WHERE f.group_id=? AND f.symbol_id=? ORDER BY f.period,f.id");
     q.integer(1, group_id);
@@ -348,7 +348,7 @@ std::vector<TimefileEntry> PayloadStore::list(int64_t group_id, int64_t symbol_i
         std::optional<int64_t> vol;
         if (sqlite3_column_type(q.statement, 7) != SQLITE_NULL) vol = q.integer(7);
         result.push_back({q.integer(0), q.integer(1), q.integer(2), int(q.integer(3)),
-                          q.integer(4), q.integer(5), q.integer(6), vol, q.text(8)});
+                          q.integer(4), q.integer(5), q.integer(6), vol, q.text(8), BlockIds::read(q, 9)});
     }
     return result;
 }
@@ -372,14 +372,15 @@ bool PayloadStore::exists(int64_t file_id) {
     return check.next();
 }
 
-std::vector<uint8_t> PayloadStore::read(const TimefileEntry& entry,
-                                        const std::string& group, const std::string& symbol) {
+Table PayloadStore::read(const TimefileEntry& entry, const std::string& group, const std::string& symbol) {
     if (!entry.volume_id || entry.volume_path.empty()) {
-        return read_file_bytes(loose_path(group, symbol, entry.period));
+        return mktpack::read(loose_path(group, symbol, entry.period));
     }
     const auto label = group + "/" + symbol + "/" + std::to_string(entry.period) + ".mkp";
     Statement q(readonly_volume(entry.volume_path), "SELECT bytes FROM blob WHERE id=?");
-    return read_blob(q, entry.id, label);
+    auto bytes = read_blob(q, entry.id, label);
+    auto [header, offset] = programs_.open(bytes, entry.ids, symbol, entry.rows, entry.first_time, entry.last_time);
+    return detail::decode_body(bytes, header, offset);
 }
 
 int64_t PayloadStore::write_to_hot(int64_t id, std::span<const uint8_t> bytes, const std::string& label) {
@@ -405,7 +406,7 @@ int64_t PayloadStore::write_to_hot(int64_t id, std::span<const uint8_t> bytes, c
 int64_t PayloadStore::write_blob(int64_t group_id, const std::string& group,
                                  int64_t symbol_id, const std::string& symbol,
                                  int period, int64_t first_time, int64_t last_time, int64_t rows,
-                                 std::span<const uint8_t> bytes) {
+                                 std::vector<uint8_t> bytes, BlockIds ids) {
     if (!packed_) {
         const auto target = loose_path(group, symbol, period);
         fs::create_directories(target.parent_path());
@@ -423,7 +424,7 @@ int64_t PayloadStore::write_blob(int64_t group_id, const std::string& group,
                               "VALUES(?,?,?,?,?,?,NULL) "
                               "ON CONFLICT(group_id,symbol_id,period) DO UPDATE "
                               "SET first_time=excluded.first_time,last_time=excluded.last_time,"
-                              "rows=excluded.rows,volume_id=NULL RETURNING id");
+                              "rows=excluded.rows,volume_id=NULL,program_id=NULL,metadata_id=NULL RETURNING id");
         upsert.integer(1, group_id);
         upsert.integer(2, symbol_id);
         upsert.integer(3, period);
@@ -434,6 +435,7 @@ int64_t PayloadStore::write_blob(int64_t group_id, const std::string& group,
         return upsert.integer(0);
     }
 
+    if (!ids.program) ids = share_block(db_, group_id, bytes);
     // 先分配稳定 id，写入成功后回填 volume_id。
     Statement upsert(db_, "INSERT INTO __timefile__(group_id,symbol_id,period,first_time,last_time,rows,volume_id) "
                           "VALUES(?,?,?,?,?,?,NULL) "
@@ -454,9 +456,10 @@ int64_t PayloadStore::write_blob(int64_t group_id, const std::string& group,
     const auto previous = upsert.integer(1);
     if (previous && previous != vol_id) needs_prune_ = true;
 
-    Statement set_vol(db_, "UPDATE __timefile__ SET volume_id=? WHERE id=?");
+    Statement set_vol(db_, "UPDATE __timefile__ SET volume_id=?,program_id=?,metadata_id=? WHERE id=?");
     set_vol.integer(1, vol_id);
-    set_vol.integer(2, id);
+    ids.bind(set_vol, 2);
+    set_vol.integer(4, id);
     set_vol.next();
     return id;
 }

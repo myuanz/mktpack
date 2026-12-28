@@ -27,7 +27,7 @@ def test_query_scales_and_empty_schema(tmp_path):
     for i, value in enumerate([Decimal("1.2"), Decimal("2.345")]):
         table = pa.table({"time": pa.array([i], type=pa.timestamp("ms", tz="UTC")), "value": [value]})
         path = f"{i}.mkp"
-        raw.write(tmp_path / 'oi' / 'BTCUSDT' / path, table, metadata={"symbol": "BTCUSDT"})
+        raw.write(tmp_path / 'oi' / 'BTCUSDT' / path, table)
         db.execute("INSERT INTO __timefile__(group_id,symbol_id,period,first_time,last_time,rows) VALUES (1,1,?,?,?,1)", (i, i, i))
     db.commit()
     dataset = mktpack.open(tmp_path)
@@ -67,6 +67,13 @@ def test_query_scales_and_empty_schema(tmp_path):
     db.commit()
     (tmp_path / "oi/BTCUSDT/1.mkp").unlink()
     assert group.read(symbol="BTCUSDT")["value"].to_pylist() == [1.2, 2.345]
+    # 原索引只读，重打包后同一卷同时容纳旧文件和新共享块。
+    packed_root = tmp_path / "mixed"
+    subprocess.run([shutil.which("mkt"), "--root", str(tmp_path), "package", str(packed_root)], check=True)
+    assert "program_id" not in {row[1] for row in db.execute("PRAGMA table_info(__timefile__)")}
+    with sqlite3.connect(packed_root / "mkt.sqlite") as index:
+        assert index.execute("SELECT period,program_id FROM __timefile__ ORDER BY period").fetchall() == [(0, 1), (1, None)]
+    assert mktpack.open(packed_root)["oi"].read().equals(result)
 
 
 def test_dataset_discovery_and_symbols(tmp_path):
@@ -91,12 +98,12 @@ def test_dataset_discovery_and_symbols(tmp_path):
 
     # BTCUSDT 在 1000 和 5000 有记录，[2000, 4000) 内实际无记录
     btc = pa.table({"time": pa.array([1000, 5000], type=pa.timestamp("ms", tz="UTC")), "value": [1, 2]})
-    raw.write(tmp_path / "kline/BTCUSDT/2024.mkp", btc, metadata={"symbol": "BTCUSDT"})
+    raw.write(tmp_path / "kline/BTCUSDT/2024.mkp", btc)
     db.execute("INSERT INTO __timefile__(group_id,symbol_id,period,first_time,last_time,rows) VALUES (1,1,2024,1000,5000,2)")
 
     # ETHUSDT 在 3000 有记录
     eth = pa.table({"time": pa.array([3000], type=pa.timestamp("ms", tz="UTC")), "value": [3]})
-    raw.write(tmp_path / "kline/ETHUSDT/2024.mkp", eth, metadata={"symbol": "ETHUSDT"})
+    raw.write(tmp_path / "kline/ETHUSDT/2024.mkp", eth)
     db.execute("INSERT INTO __timefile__(group_id,symbol_id,period,first_time,last_time,rows) VALUES (1,2,2024,3000,3000,1)")
     db.commit()
 

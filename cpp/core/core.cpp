@@ -309,8 +309,11 @@ const ZSTD_DDict* header_ddict(unsigned dict_id) {
     return ddicts[dict_id].get();
 }
 
-Json parse_header_region(ByteSpan region) {
-    if (!is_zstd_frame(region)) return parse_header_json({reinterpret_cast<const char*>(region.data()),region.size()});
+Bytes compress_header(ByteSpan bytes) {
+    return compress<3>(bytes);
+}
+
+ByteSpan decompress_header(ByteSpan region) {
     const auto raw_size=ZSTD_getFrameContentSize(region.data(),region.size());
     check(raw_size!=ZSTD_CONTENTSIZE_ERROR && raw_size!=ZSTD_CONTENTSIZE_UNKNOWN && raw_size<=64ULL*1024*1024,
           "MKP 压缩头部长度无效");
@@ -324,7 +327,7 @@ Json parse_header_region(ByteSpan region) {
         ? ZSTD_decompressDCtx(dctx.get(),text.data(),text.size(),region.data(),region.size())
         : ZSTD_decompress_usingDDict(dctx.get(),text.data(),text.size(),region.data(),region.size(),header_ddict(dict_id));
     check(!ZSTD_isError(actual) && actual==text.size(),"头部解压失败");
-    return parse_header_json(text);
+    return {reinterpret_cast<const uint8_t*>(text.data()),text.size()};
 }
 
 std::pair<Json,size_t> header(ByteSpan bytes) {
@@ -332,7 +335,9 @@ std::pair<Json,size_t> header(ByteSpan bytes) {
     uint32_t size=0;
     for (int i=0;i<4;++i) size|=uint32_t(bytes[8+i])<<(8*i);
     check(size<=bytes.size()-12,"头部截断");
-    auto description=parse_header_region(bytes.subspan(12,size));
+    auto region=bytes.subspan(12,size);
+    if (is_zstd_frame(region)) region=decompress_header(region);
+    auto description=parse_header_json({reinterpret_cast<const char*>(region.data()),region.size()});
     check(description.at("version")==1,"格式版本错误");
     check(!description.contains("column_version") || description.at("column_version")==1 ||
           description.at("column_version")==2,"列描述版本错误");
@@ -400,10 +405,10 @@ static Bytes encode_impl(const Table& table,Json schema,Columns& storage,const E
         check(type=="timestamp" || type=="integer" || type=="real" || type=="decimal","不支持的数值列类型");
     }
     Json header={{"version",1},{"rows",rows},{"time_column","time"},
-                 {"symbol",table.metadata.value("symbol","")},{"metadata",table.metadata},
-                 {"columns",Json::array()},
+                 {"symbol",table.symbol},{"columns",Json::array()},
                  {"first_time",rows?Json(time.front()):Json(nullptr)},
                  {"last_time",rows?Json(time.back()):Json(nullptr)}};
+    if (!table.metadata.empty()) header["metadata"]=table.metadata;
     std::vector<Bytes> payload;
     header["column_version"]=2;
     encode_columns(columns,storage,std::move(schema),encoding,header,payload);
@@ -420,13 +425,13 @@ Bytes encode(Table&& table,const Encoding& encoding) {
 static Table decode_selected(ByteSpan bytes,const std::vector<std::string>* requested,
                              std::span<ColumnBuffer> output={}) {
     auto [description,offset]=header(bytes);
+    return decode_body(bytes,description,offset,requested,output);
+}
+
+static Table decode_legacy(ByteSpan bytes,const Json& description,size_t offset,
+                           const std::vector<std::string>* requested,std::span<ColumnBuffer> output) {
     const size_t rows=description.at("rows");
-    for (const auto& dest:output)
-        check(dest.values.size()==rows,"索引行数与载荷不一致");
-    if (description.value("column_version",1)==2 || description.value("codec","")=="predictive")
-        return decode_columns(bytes,description,offset,requested,output);
     Table table;
-    table.metadata=description.at("metadata");
     std::map<std::string,Json> descriptors;
     std::set<std::string> selected;
     if (requested) {
@@ -512,6 +517,27 @@ static Table decode_selected(ByteSpan bytes,const std::vector<std::string>* requ
     }
     return table;
 }
+
+Table detail::decode_body(ByteSpan bytes,Json& description,size_t offset,const std::vector<std::string>* requested,
+                          std::span<ColumnBuffer> output,Encoding* rewrite) {
+    const size_t rows=description.at("rows");
+    for (const auto& dest:output)
+        check(dest.values.size()==rows,"索引行数与载荷不一致");
+    const bool legacy=description.value("column_version",1)==1;
+    auto table=!legacy || description.value("codec","")=="predictive"
+        ? decode_columns(bytes,description,offset,requested,output,rewrite)
+        : decode_legacy(bytes,description,offset,requested,output);
+    if (output.empty()) {
+        table.symbol=description.value("symbol","");
+        if (auto it=description.find("metadata"); it!=description.end()) {
+            table.metadata=std::move(*it);
+            // v1 自动附加的字段不随裁剪、合并带入新文件。
+            if (legacy) for (auto key:{"symbol","group","exchange","lossy_columns"}) table.metadata.erase(key);
+        }
+    }
+    return table;
+}
+
 void detail::decode_into(ByteSpan bytes,const std::vector<std::string>& requested,std::span<ColumnBuffer> output) {
     check(requested.size()==output.size(),"投影与输出列数量不一致");
     decode_selected(bytes,&requested,output);
@@ -570,14 +596,11 @@ void write(const std::filesystem::path& path, const Table& table,const Encoding&
 Table merge(const std::vector<Table>& inputs) {
     Table output;
     if (inputs.empty()) return output;
+    output.symbol=inputs.front().symbol;
     output.metadata=inputs.front().metadata;
     output.schema=inputs.front().schema;
     for (const auto& table:inputs) {
         check(table.schema.size()==output.schema.size(),"合并列不一致");
-        if (table.metadata.contains("lossy_columns")) {
-            if (!output.metadata.contains("lossy_columns")) output.metadata["lossy_columns"]=Json::object();
-            output.metadata["lossy_columns"].update(table.metadata.at("lossy_columns"));
-        }
         for (auto& [name,schema]:output.schema.items()) {
             schema["type"]=decimal_as_real(schema.at("type").get<std::string>());
             if (decimal_as_real(table.schema.at(name).at("type").get<std::string>())=="real") schema["type"]="real";

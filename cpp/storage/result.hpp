@@ -10,7 +10,7 @@ struct MkpOutput {
 
     void set_symbols(std::span<const std::pair<std::string, size_t>> symbol_runs);
     void write_slice(const Table& table, size_t slice_first, size_t slice_rows, size_t dst_offset);
-    void read_block(std::span<const uint8_t> bytes, size_t rows, size_t dst_offset);
+    void read_block(std::span<const uint8_t> bytes, Json* program, size_t rows, size_t dst_offset);
 
 private:
     std::span<int64_t> destination(size_t column, size_t rows, size_t offset);

@@ -1,5 +1,6 @@
 #include <mktpack/storage.hpp>
 #include "result.hpp"
+#include "mkp.hpp"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -132,8 +133,9 @@ std::vector<std::string> symbols(const std::filesystem::path& root, const std::s
         while(names.next())result.push_back(names.text(0));
         return result;
     }
+    Programs programs{database};
     Statement files(database,
-        "SELECT s.name,g.name||'/'||s.name||'/'||f.period||'.mkp',f.id,coalesce(v.path,''),f.first_time,f.last_time "
+        "SELECT s.name,g.name||'/'||s.name||'/'||f.period||'.mkp',f.id,coalesce(v.path,''),f.first_time,f.last_time,f.rows," + block_fields(database) + " "
         "FROM __timefile__ f JOIN __group__ g ON g.id=f.group_id JOIN __symbols__ s ON s.id=f.symbol_id "
         "LEFT JOIN __volumes__ v ON v.id=f.volume_id "
         "WHERE g.name=? AND f.rows>0 AND f.first_time<? AND f.last_time>=? "
@@ -141,7 +143,7 @@ std::vector<std::string> symbols(const std::filesystem::path& root, const std::s
     files.text(1,group);
     files.integer(2,end);
     files.integer(3,start);
-    struct Candidate { std::string symbol,path,volume; int64_t id; };
+    struct Candidate { std::string symbol,path,volume; int64_t id,rows,program; };
     std::set<std::string> confirmed;
     std::vector<Candidate> uncertain;
     while(files.next()) {
@@ -149,7 +151,7 @@ std::vector<std::string> symbols(const std::filesystem::path& root, const std::s
         if(confirmed.contains(symbol))continue;
         const auto first=files.integer(4),last=files.integer(5);
         if(first>=start || last<end)confirmed.insert(std::move(symbol));
-        else uncertain.push_back({std::move(symbol),files.text(1),files.text(3),files.integer(2)});
+        else uncertain.push_back({std::move(symbol),files.text(1),files.text(3),files.integer(2),files.integer(6),files.integer(7)});
     }
     if(!uncertain.empty()) {
         const std::vector<std::string> time_only{"time"};
@@ -165,7 +167,7 @@ std::vector<std::string> symbols(const std::filesystem::path& root, const std::s
                 Statement blob(*volume,"SELECT bytes FROM blob WHERE id=?");
                 bytes=read_blob(blob,entry.id,entry.path);
             }
-            const auto table=decode(bytes,time_only);
+            const auto table=read_block(bytes,programs.get(entry.program),entry.rows,&time_only);
             const auto& times=table.columns.at("time");
             const auto it=std::lower_bound(times.begin(),times.end(),start);
             if(it!=times.end() && *it<end)confirmed.insert(entry.symbol);
@@ -216,13 +218,14 @@ struct Entry {
     int64_t id, first_time, last_time;
     size_t rows;
     bool boundary;
+    const Json* program;
 };
 
-std::vector<Entry> select_entries(Database& database, const std::string& group,
+std::vector<Entry> select_entries(Database& database, Programs& programs, const std::string& group,
                                   const std::vector<std::string>& symbols, int64_t start, int64_t end) {
     if (start >= end) return {};
     std::string sql = "SELECT s.name,g.name||'/'||s.name||'/'||f.period||'.mkp',f.id,coalesce(v.path,''),"
-                      "f.first_time,f.last_time,f.rows "
+                      "f.first_time,f.last_time,f.rows," + block_fields(database) + " "
                       "FROM __timefile__ f JOIN __group__ g ON g.id=f.group_id JOIN __symbols__ s ON s.id=f.symbol_id "
                       "LEFT JOIN __volumes__ v ON v.id=f.volume_id "
                       "WHERE g.name=? AND f.rows>0 AND f.first_time<? AND f.last_time>=?";
@@ -244,7 +247,7 @@ std::vector<Entry> select_entries(Database& database, const std::string& group,
         const int64_t first = files.integer(4), last = files.integer(5);
         entries.push_back({files.text(0), loose ? files.text(1) : std::string{}, std::move(volume),
                            files.integer(2), first, last, static_cast<size_t>(files.integer(6)),
-                           first < start || last >= end});
+                           first < start || last >= end, programs.get(files.integer(7))});
     }
     return entries;
 }
@@ -400,7 +403,7 @@ struct ResetStatement {
 // 按自适应小批次并行读取松散文件或分卷 BLOB 零拷贝视图，并调用 visit(entry_idx, span)。
 template<class Visit>
 void for_each_payload(const std::filesystem::path& root, const std::vector<Entry>& entries,
-                      std::span<const size_t> selected, Visit&& visit) {
+                      std::span<const size_t> selected, Visit&& callback) {
     if (selected.empty()) return;
     std::map<std::string, Volume> volumes;
     std::vector<size_t> loose_indices;
@@ -433,6 +436,8 @@ void for_each_payload(const std::filesystem::path& root, const std::vector<Entry
 
     auto worker_fn = [&] {
         try {
+            // 每个工作线程各持一份当前程序的可写列声明。
+            auto visit = callback;
             VolumeCache readers;
             for (size_t b_idx = next_batch.fetch_add(1, std::memory_order_relaxed);
                  b_idx < batches.size() && !cancelled.load(std::memory_order_acquire);
@@ -492,7 +497,8 @@ QueryResult query(const std::filesystem::path& root, const std::string& group,
         return sql_result(reader, database, symbols, start, end, std::move(names));
     }
 
-    const auto entries = select_entries(database, group, symbols, start, end);
+    Programs programs{database};
+    const auto entries = select_entries(database, programs, group, symbols, start, end);
     if (entries.empty()) return init_mkp_output(spec.schema, std::move(names), 0).result;
 
     std::set<std::string> field_set;
@@ -507,7 +513,7 @@ QueryResult query(const std::filesystem::path& root, const std::string& group,
 
     std::vector<Slice> boundary_slices(entries.size());
     for_each_payload(database.root, entries, boundary_indices, [&](size_t idx, std::span<const uint8_t> bytes) {
-        auto table = decode(bytes, boundary_fields);
+        auto table = read_block(bytes, entries[idx].program, entries[idx].rows, &boundary_fields);
         const auto& time = table.columns.at("time");
         const size_t first = static_cast<size_t>(std::lower_bound(time.begin(), time.end(), start) - time.begin());
         const size_t last = static_cast<size_t>(std::lower_bound(time.begin() + first, time.end(), end) - time.begin());
@@ -536,9 +542,16 @@ QueryResult query(const std::filesystem::path& root, const std::string& group,
     boundary_slices.clear();
 
     if (!out.fields.empty()) {
-        for_each_payload(database.root, entries, middle_indices, [&](size_t idx, std::span<const uint8_t> bytes) {
-            out.read_block(bytes, entries[idx].rows, row_offsets[idx]);
-        });
+        auto read = [&, previous = static_cast<const Json*>(nullptr), header = Json{}]
+                    (size_t idx, std::span<const uint8_t> bytes) mutable {
+            const auto& entry = entries[idx];
+            if (entry.program && previous != entry.program) {
+                previous = entry.program;
+                header = *previous;
+            }
+            out.read_block(bytes, entry.program ? &header : nullptr, entry.rows, row_offsets[idx]);
+        };
+        for_each_payload(database.root, entries, middle_indices, read);
     }
     return std::move(out.result);
 }
@@ -551,7 +564,8 @@ Json check_dataset(const std::filesystem::path& root) {
                                    "UNION ALL SELECT 'sqlite',group_id FROM __sqlite_partitions__ p WHERE volume_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM __volumes__ v WHERE v.id=p.volume_id)");
         while(missing.next())errors.push_back(missing.text(0)+" 卷映射不存在："+std::to_string(missing.integer(1)));
     }
-    Statement files(database,"SELECT f.id,g.name||'/'||s.name||'/'||f.period||'.mkp',first_time,last_time,rows,coalesce(v.path,'') "
+    Programs programs{database};
+    Statement files(database,"SELECT f.id,g.name||'/'||s.name||'/'||f.period||'.mkp',first_time,last_time,rows,coalesce(v.path,'')," + block_fields(database) + " "
                              "FROM __timefile__ f JOIN __group__ g ON g.id=f.group_id JOIN __symbols__ s ON s.id=f.symbol_id "
                              "LEFT JOIN __volumes__ v ON v.id=f.volume_id ORDER BY v.path,f.id");
     std::optional<Database> volume;
@@ -573,7 +587,9 @@ Json check_dataset(const std::filesystem::path& root) {
                 bytes=read_blob(*blob,files.integer(0),path);
                 if(bytes.empty())throw std::runtime_error("分卷载荷为空："+path);
             }
-            const auto table=decode(bytes);
+            const auto* program=programs.get(files.integer(6));
+            if(auto id=files.integer(7)) programs.attrs(id);
+            const auto table=read_block(bytes,program,files.integer(4));
             const auto& time=table.columns.at("time");
             const bool valid=!time.empty() && time.size()==size_t(files.integer(4)) && time.front()==files.integer(2) &&
                              time.back()==files.integer(3) && std::is_sorted(time.begin(),time.end());

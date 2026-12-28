@@ -123,7 +123,8 @@ int main() {
     options.end=timestamp("2024-03-01");
     download(options);
     expect(read(annual).columns.at("time").size()==2,"局部恢复后增量补另一月失败");
-    expect(!info(annual)["metadata"].contains("lossy_columns"),"默认下载未保持无损编码");
+    expect(!info(annual).contains("metadata") && read(annual).symbol=="BTCUSDT","年文件品种或元数据错误");
+    expect(!read(annual).schema.at("taker_buy_volume").contains("encoding"),"默认下载未保持无损编码");
     expect(read(annual).columns.at("taker_buy_volume")==std::vector<int64_t>({4,5}),"默认无损下载数值改变");
     {
         DB db(root/"mkt.sqlite");
@@ -186,7 +187,8 @@ int main() {
     lossy_options.lossy_taker=true;
     download(lossy_options);
     const auto lossy=lossy_options.root/"kline/BTCUSDT/2024.mkp";
-    expect(info(lossy)["metadata"].contains("lossy_columns"),"开启有损编码未生效");
+    expect(!info(lossy).contains("metadata") &&
+           read(lossy).schema.at("taker_buy_volume").at("encoding")=="ratio_1000","量化文件列声明错误");
     auto rest_options=options;
     rest_options.root=root/"rest";
     rest_options.groups={};
@@ -356,6 +358,8 @@ int main() {
         expect(mktpack::describe(packed,"kline","BTCUSDT")["rows"]==1,"打包数据集热卷行数错误");
         {
             DB db(packed/"mkt.sqlite");
+            storage::Statement attrs(db,"SELECT 1 FROM __mkp_metadata__");
+            expect(!attrs.next(),"币安常规块写入了元数据");
             const auto id=db.file_id("kline","BTCUSDT",202401);
             storage::Database hot(packed/"hot.data");
             storage::Statement files(hot,"SELECT id FROM blob");

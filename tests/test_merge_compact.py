@@ -88,7 +88,7 @@ def add_mkp(root: Path, db: sqlite3.Connection, group: str, symbol: str, period:
         'time': pa.array(times, type=pa.timestamp('ms', tz='UTC')),
         'value': [Decimal(v) for v in values],
     })
-    raw.write(root / relative, table, metadata={'group': group, 'symbol': symbol})
+    raw.write(root / relative, table.append_column('symbol', pa.array([symbol] * len(times))))
     h = raw.info(root / relative)
     db.execute('INSERT OR IGNORE INTO __group__(name,kind) VALUES (?, ?)', (group, 'timeseries'))
     schema = json.loads(db.execute('SELECT schema FROM __group__ WHERE name=?', (group,)).fetchone()[0])

@@ -33,7 +33,7 @@ Table sample(Values x) {
     for (size_t i = 0; i < x.size(); ++i) time.push_back(i / 2);
     t.columns["x"] = std::move(x);
     t.schema = {{"time", {{"type", "timestamp"}}}, {"x", {{"type", "integer"}}}};
-    t.metadata = {{"symbol", "TEST"}, {"source", "column_test"}};
+    t.symbol = "TEST";
     return t;
 }
 
@@ -663,8 +663,8 @@ void schema_cases() {
     const auto restored = decode(bytes);
     expect(restored.columns.at("x") == Values{0, 333000, 333, 1000, 1000000} &&
            restored.schema.at("x").at("scale") == 6 && restored.schema.at("x").at("reference") == "volume", "比例精度");
-    expect(restored.metadata.at("lossy_columns").at("x") == Json{{"ratio_step", 0.001}, {"reference", "volume"}},
-           "显式量化元数据");
+    expect(restored.schema.at("x").at("encoding") == "ratio_1000" && !info(bytes).contains("metadata"),
+           "量化由列声明记录");
     expect(decode(bytes, {"y"}).columns.at("y") == t.columns.at("y"), "量化列间接依赖");
     t = sample({1, 2, 3});
     for (auto name : {"high", "low", "open", "close"}) {
@@ -725,6 +725,101 @@ Bytes plain_header(Json header, std::span<const uint8_t> payload) {
     if (header.value("column_version", 1) == 2) compact_columns(header);
     const auto text = header.dump();
     return with_header({reinterpret_cast<const uint8_t*>(text.data()), text.size()}, payload);
+}
+
+void shared_programs() {
+    namespace fs = std::filesystem;
+    using namespace storage;
+    const auto root = fs::temp_directory_path() /
+        ("mktpack-share-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    auto create = [&](const std::string& name, bool packed) {
+        fs::create_directories(root / name);
+        Database db(root / name, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE);
+        create_index(db);
+        if (packed) db.exec("PRAGMA application_id=0x4d4b5450");
+    };
+    auto append = [&](const std::string& name, int period, Table t, const Encoding& encoding) {
+        Database db(root / name, SQLITE_OPEN_READWRITE);
+        merge_group_schema(db, "tick", t.schema);
+        const auto& time = t.columns.at("time");
+        auto bytes = encode(t, encoding);
+        PayloadStore(db).write_blob(group_id(db, "tick"), "tick", symbol_id(db, "TEST"), "TEST",
+                                    period, time.front(), time.back(), time.size(), bytes);
+        return bytes;
+    };
+    auto count = [&](const std::string& name) {
+        Database db(root / name);
+        Statement q(db, "SELECT count(*) FROM __mkp_program__");
+        q.next();
+        return q.integer(0);
+    };
+    create("base", true);
+    create("delta", true);
+    create("files", false);
+    Encoding a{"x { return adaptive(x,x-1) }"};
+    auto first = sample({5, 5, 5, 5});
+    first.metadata = {{"note", "源文件已修订"}};
+    auto second = sample({4, 1, 6, 8});
+    second.columns["time"] = {2, 2, 3, 3};
+    const auto x = append("base", 1, first, a);
+    const auto y = append("base", 2, second, a);
+    expect(count("base") == 1, "常量和变化列应共用程序");
+    auto third = sample({-2, 4, 6, 8, 10, 11, 23, 55});
+    third.columns["time"] = {4, 4, 5, 5, 6, 6, 7, 7};
+    third.metadata = {{"other", {{"symbols", {"X", "Y"}}}}};
+    Encoding b{"x { return x-x'''-@bias }"};
+    b.columns["x"].parameters["bias"] = -7;
+    const auto z = append("delta", 3, third, b);
+    // 两库的程序和元数据编号均从 1 起，内容不同。
+    merge_dataset(root / "base", root / "delta");
+    merge_dataset(root / "base", root / "delta");
+    expect(count("base") == 2, "跨库程序编号应按内容重映射且重复合并不增加副本");
+    auto result = query(root / "base", "tick", {}, 1, 7, std::vector<std::string>{"x"});
+    const Values expected{5, 5, 4, 1, 6, 8, -2, 4, 6, 8, 10, 11};
+    expect(result.rows == expected.size() &&
+           !std::memcmp(result.columns[0].buffers[1].data(), expected.data(), expected.size() * 8),
+           "跨程序切片应保留同时间行顺序");
+    expect(symbols(root / "base", "tick", 5, 6) == std::vector<std::string>{"TEST"}, "边界块时间投影");
+    merge_dataset(root / "files", root / "base");
+    auto file = [&](int period) { return root / "files/tick/TEST" / (std::to_string(period) + ".mkp"); };
+    expect(read_file_bytes(file(1)) == x && read_file_bytes(file(2)) == y && read_file_bytes(file(3)) == z,
+           "导出独立文件应还原原始头和列帧");
+    package(root / "base", root / "slice", {.start=5, .end=7});
+    expect(count("slice") == 1, "裁剪后应只保留用到的程序");
+    merge_dataset(root / "files", root / "slice");
+    expect(info(file(3)).at("program").at("source") == b.program && read(file(3)).metadata == third.metadata &&
+           read(file(3)).columns.at("x") == Values{6, 8, 10, 11}, "裁剪保留作者程序并重选初值");
+    fs::remove_all(root);
+}
+
+void shared_parameters() {
+    using namespace storage;
+    Database db(":memory:", SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE);
+    create_index(db);
+    Programs programs{db};
+    const auto group = group_id(db, "tick");
+    for (int scale : {0, 2, 4}) for (int multiplier : {0, 10, 100}) for (bool constant : {false, true}) {
+        Table t;
+        t.symbol = "TEST";
+        t.schema = {{"time", {{"type", "timestamp"}}}, {"price", {{"type", "real"}, {"scale", 2}}},
+                    {"vol", {{"type", "integer"}}}, {"amount", {{"type", "real"}, {"scale", scale},
+                    {"prediction", {{"kind", "trade_value"}, {"price", "price"}, {"volume", "vol"}}}}}};
+        if (multiplier) t.schema["amount"]["prediction"]["multiplier"] = multiplier;
+        for (int i = 0; i < 300; ++i) {
+            t.columns["time"].push_back(i);
+            t.columns["price"].push_back(12300);
+            t.columns["vol"].push_back(i);
+            const auto amount = constant ? 0 : 123LL * i * (multiplier ? multiplier : 5);
+            t.columns["amount"].push_back(rescale(amount, 0, scale));
+        }
+        const auto original = encode(t);
+        auto bytes = original;
+        const auto ids = share_block(db, group, bytes);
+        expect(!ids.metadata, "普通块无需元数据编号");
+        expect(ids.program == 1, "尺度、常量、估计与指定乘数不应产生不同程序");
+        expect(programs.standalone(bytes, ids, "TEST", 300, 0, 299) == original, "块参数应完整还原");
+        expect(read_block(bytes, programs.get(ids.program), 300).columns == t.columns, "成交额按块恢复");
+    }
 }
 
 void compact_header() {
@@ -870,8 +965,8 @@ void output_buffers() {
     for (auto p : {Values{33, 99, 31, 90}, t.columns.at("x")}) {
         t.columns["p"] = p;
         const auto bytes = encode(t, {"x {return sparse(zigzag(x-p))}"});
-        reject([&] { out.read_block(bytes, 3, 1); });
-        out.read_block(bytes, 4, 1);
+        reject([&] { out.read_block(bytes, nullptr, 3, 1); });
+        out.read_block(bytes, nullptr, 4, 1);
         for (size_t i = 0; i < out.result.names.size(); ++i) {
             const auto& name = out.result.names[i];
             const auto* data = out.result.columns[i].buffers[1].data() + 8;
@@ -929,7 +1024,8 @@ struct Legacy {
     Bytes payload;
 
     explicit Legacy(size_t rows) : header{{"version", 1}, {"codec", "predictive"}, {"rows", rows},
-        {"metadata", {{"symbol", "TEST"}, {"source", "column_test"}}}, {"columns", Json::array()}} {}
+        {"symbol", "TEST"}, {"metadata", {{"symbol", "TEST"}, {"group", "tick"}, {"source", "column_test"}}},
+        {"columns", Json::array()}} {}
 
     void add(Json d, Values stream = {}, int mode = 0) {
         const auto& transform = d.at("transform");
@@ -1000,7 +1096,8 @@ void predictive() {
     const auto bytes = detail::assemble(block.header, {block.payload});
     expect(bytes[12] == 0x28 && info(bytes) == block.header, "存量压缩头应保留原列描述");
     const auto t = decode(bytes);
-    expect(t.metadata == block.header.at("metadata") && t.columns == expected, "存量预测整数、重复时间或元数据错误");
+    expect(t.symbol == "TEST" && t.metadata == Json{{"source", "column_test"}} && t.columns == expected,
+           "存量预测整数、重复时间或元数据错误");
     for (const auto& d : block.header.at("columns")) {
         const std::string name = d.at("name");
         Json spec{{"type", d.at("type") == "decimal" ? Json("real") : d.at("type")}, {"scale", d.value("scale", 0)}};
@@ -1072,6 +1169,7 @@ void mixed_files() {
     old.add({{"name", "time"}, {"type", "timestamp"}, {"transform", "delta"}, {"first", 10}, {"factor", 1}}, {1, 0, 2});
     old.add({{"name", "x"}, {"type", "decimal"}, {"scale", 1}, {"transform", "direct"},
              {"first", 41}, {"factor", 3}}, {1, 10, -3});
+    old.header["metadata"].erase("source");
     auto current = sample({1001, 1111, 1120});
     current.columns["time"] = {9, 10, 11};
     current.schema["x"] = {{"type", "real"}, {"scale", 2}};
@@ -1079,10 +1177,11 @@ void mixed_files() {
     write("column-v2.mkp", current);
     merge_files({"column-v1.mkp", "column-v2.mkp"}, "column-merged.mkp");
     auto result = read("column-merged.mkp");
-    expect(info("column-merged.mkp").at("column_version") == 2 &&
+    const auto header = info("column-merged.mkp");
+    expect(header.at("column_version") == 2 && !header.contains("metadata") &&
            result.columns == Columns{{"time", {9, 10, 10, 10, 11, 12}}, {"x", {1001, 410, 300, 1111, 1120, -90}}} &&
-           result.schema.at("x") == current.schema.at("x") && result.metadata == current.metadata,
-           "混合文件合并应保留最高精度、同时间源顺序和元数据，写出列描述 v2");
+           result.schema.at("x") == current.schema.at("x") && result.symbol == current.symbol,
+           "混合文件合并应保留最高精度、同时间源顺序和品种，省去旧版自动元数据");
     for (auto file : {"column-v1.mkp", "column-v2.mkp", "column-merged.mkp"}) std::filesystem::remove(file);
 }
 
@@ -1099,7 +1198,7 @@ int main(int argc, char**) {
     if (argc > 1) {
         const auto restored = mktpack::read(path);
         const auto expected = file_sample();
-        expect(restored.columns == expected.columns && restored.metadata == expected.metadata, "独立进程读取失败");
+        expect(restored.columns == expected.columns && restored.symbol == expected.symbol && restored.metadata == expected.metadata, "独立进程读取失败");
         std::filesystem::remove(path);
         return 0;
     }
@@ -1118,6 +1217,8 @@ int main(int argc, char**) {
     prediction_overflow();
     schema_cases();
     compact_header();
+    shared_parameters();
+    shared_programs();
     projection();
     projection_scratch();
     output_buffers();

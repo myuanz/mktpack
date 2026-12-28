@@ -92,6 +92,11 @@ struct Stream {
 
 const uint64_t* unpack_stream(ByteSpan bytes,size_t offset,Stream descriptor,size_t rows,uint64_t* output=nullptr);
 Json parse_header_json(std::string_view text);
+Bytes compress_header(ByteSpan bytes);
+ByteSpan decompress_header(ByteSpan bytes);
+// SQLite 只保存块参数和列帧，声明和程序由索引提供。
+Bytes pack_block(Json& columns, const Json& streams, ByteSpan payload);
+size_t unpack_block(Json& header, ByteSpan bytes);
 std::pair<Json,size_t> header(ByteSpan bytes);
 Bytes assemble(const Json& header,const std::vector<Bytes>& payload);
 void expand_column(Json& column,Json& stream,size_t rows);
@@ -107,7 +112,9 @@ struct ColumnBuffer {
     std::span<int64_t> values;
     int scale = 0;
 };
+Table decode_body(ByteSpan bytes, Json& header, size_t offset, const std::vector<std::string>* requested = nullptr,
+                  std::span<ColumnBuffer> output = {}, Encoding* rewrite = nullptr);
 void decode_into(ByteSpan bytes,const std::vector<std::string>& requested,std::span<ColumnBuffer> output);
 Table decode_columns(ByteSpan bytes,Json& header,size_t offset,const std::vector<std::string>* requested,
-                     std::span<ColumnBuffer> output);
+                     std::span<ColumnBuffer> output, Encoding* rewrite = nullptr);
 }

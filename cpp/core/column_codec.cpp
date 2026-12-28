@@ -649,10 +649,22 @@ void encode_columns(ColumnViews& columns, Columns& storage, Json schema, const E
 }
 
 Table decode_columns(ByteSpan bytes, Json& header, size_t offset, const std::vector<std::string>* requested,
-                     std::span<ColumnBuffer> buffers) {
+                     std::span<ColumnBuffer> buffers, Encoding* rewrite) {
     const bool predictive_v1 = header.value("column_version", 1) == 1;
     if (predictive_v1) header["program"] = {{"source", ""}};
     Program program(header, nullptr, nullptr, nullptr, requested);
+    if (rewrite && !predictive_v1) {
+        rewrite->program = header.at("program").at("source");
+        // 裁剪时重选路径、重新估计参数，保留只能从外部取得的绑定。
+        const auto& ir = program.custom->ir;
+        for (const auto& target : ir.targets) {
+            for (const auto& [id, value] : program.plans[target.column].parameters) {
+                const auto& node = ir.nodes[id];
+                if (node.args.empty() || ir.nodes[node.args.front().node].op == Op::Literal)
+                    rewrite->columns[ir.columns[target.column].name].parameters[node.parameter] = value;
+            }
+        }
+    }
     auto& descriptions = header.at("columns");
     const auto& sizes = predictive_v1 ? descriptions : header.at("streams");
     for (size_t i = 0; i < descriptions.size(); ++i) {
@@ -663,7 +675,6 @@ Table decode_columns(ByteSpan bytes, Json& header, size_t offset, const std::vec
     }
     check(offset == bytes.size(), "文件尾有多余字节");
     Table table;
-    if (buffers.empty()) table.metadata = std::move(header.at("metadata"));
     const size_t rows = header.at("rows");
     std::vector<int64_t*> output(descriptions.size());
     // 投影以外的依赖列只活到本块恢复完毕，按工作线程复用。

@@ -43,7 +43,7 @@ void create_funding(storage::Database& db) {
 
 // 调用方将分区替换和下载状态更新放在同一事务中
 void write_funding(storage::Database& db,const Table& table,int64_t start,int64_t end) {
-    const auto symbol=storage::symbol_id(db,table.metadata.at("symbol"));
+    const auto symbol=storage::symbol_id(db,table.symbol);
     storage::Statement remove(db,"DELETE FROM funding_data.funding_rate_settlement WHERE symbol_id=? AND time>=? AND time<?");
     remove.integer(1,symbol); remove.integer(2,start); remove.integer(3,end); remove.next();
     const int scale=table.schema.at("funding_rate").value("scale",0);
@@ -247,7 +247,7 @@ std::vector<std::string> split(const std::string& line) {
 Table csv(const std::string& text, const std::string& group, const std::string& symbol,
           int64_t start, int64_t end) {
     Table table;
-    table.metadata={{"symbol",symbol},{"group",group}};
+    table.symbol=symbol;
     std::vector<std::pair<std::string,size_t>> fields;
     if (group=="kline") {
         fields={{"open",1},{"high",2},{"low",3},{"close",4},{"volume",5},{"taker_buy_volume",9}};
@@ -312,16 +312,16 @@ void consolidate(DB& db, const Options& options, const std::string& group, const
         if(progress) progress("合并",std::to_string(target_period));
         std::vector<Table> tables;
         tables.reserve(items.size());
-        for (const auto& item:items) tables.push_back(decode(db.store.read(item,group,symbol)));
+        for (const auto& item:items) tables.push_back(db.store.read(item,group,symbol));
         auto table=merge(tables);
         if (table.columns.contains("taker_buy_volume")) set_taker_encoding(table.schema,options.lossy_taker);
         const auto& time=table.columns.at("time");
-        const auto bytes=encode(table);
+        auto bytes=encode(table);
         std::vector<fs::path> deferred_unlink;
         db.exec("BEGIN IMMEDIATE");
         update_group_schema(db,group,bytes);
         const auto target=db.store.write_blob(group_key,group,symbol_key,symbol,target_period,
-                                              time.front(),time.back(),static_cast<int64_t>(time.size()),bytes);
+                                              time.front(),time.back(),static_cast<int64_t>(time.size()),std::move(bytes));
         for (const auto& item:items) {
             if (item.id==target) continue;
             db.remap_file(item.id,target);
@@ -365,7 +365,7 @@ void store_source(DB& db, const Options& options, const std::string& group,
                 replaced.push_back(entry);
                 continue;
             }
-            auto previous=decode(db.store.read(entry,group,symbol));
+            auto previous=db.store.read(entry,group,symbol);
             const auto& times=previous.columns.at("time");
             const auto a=std::lower_bound(times.begin(),times.end(),begin)-times.begin();
             const auto b=std::lower_bound(times.begin(),times.end(),end)-times.begin();
@@ -377,12 +377,12 @@ void store_source(DB& db, const Options& options, const std::string& group,
     auto combined=merge(tables);
     if (combined.columns.contains("taker_buy_volume")) set_taker_encoding(combined.schema,options.lossy_taker);
     const auto& time=combined.columns.at("time");
-    const auto bytes=encode(combined);
+    auto bytes=encode(combined);
     std::vector<fs::path> deferred_unlink;
     db.exec("BEGIN IMMEDIATE");
     update_group_schema(db,group,bytes);
     const auto target=db.store.write_blob(group_key,group,symbol_key,symbol,target_period,
-                                          time.front(),time.back(),static_cast<int64_t>(time.size()),bytes);
+                                          time.front(),time.back(),static_cast<int64_t>(time.size()),std::move(bytes));
     for (const auto& entry:replaced) {
         if (entry.id==target) continue;
         db.remap_file(entry.id,target);
@@ -437,7 +437,6 @@ void funding_rest(DB& db, const Options& options, const std::string& symbol, int
     }
     for(auto& [period,csv_text]:days) {
         auto table=csv(csv_text.str(),"funding_rate_settlement",symbol,INT64_MIN,INT64_MAX);
-        table.metadata["interval_hours_source"]="相邻实际结算时间差四舍五入到小时";
         const auto covered_until=std::min(options.end,timestamp(period)+86400000);
         const auto source_id=db.rest_source(symbol,period);
         if(db.completed(source_id,options.full,covered_until)) continue;

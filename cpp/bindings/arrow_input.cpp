@@ -146,10 +146,10 @@ Json import_column(const nb::module_& pa, const nb::object& types, nb::object co
     return {{"type",kind},{"scale",scale}};
 }
 
-void import_symbol(const nb::object& column, Json& metadata) {
+std::string import_symbol(const nb::object& column) {
     auto symbols = column.attr("unique")();
     if (nb::len(symbols) > 1) throw std::invalid_argument("单文件只能保存一个 symbol");
-    if (nb::len(symbols) == 1) metadata["symbol"] = nb::cast<std::string>(symbols[0].attr("as_py")());
+    return nb::len(symbols) ? nb::cast<std::string>(symbols[0].attr("as_py")()) : std::string{};
 }
 }
 
@@ -163,7 +163,7 @@ Table table_from_arrow(nb::handle table, Json schema, Json metadata) {
         const auto& name = names[i];
         nb::object column = table.attr("column")(i);
         if (name == "symbol") {
-            import_symbol(column, result.metadata);
+            result.symbol = import_symbol(column);
             continue;
         }
         if (result.columns.contains(name)) throw std::invalid_argument("重复列名：" + name);

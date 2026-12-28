@@ -231,7 +231,9 @@ Json merge_dataset(const fs::path& target, const fs::path& source, const MergeOp
 
         if (!mkp_groups.empty()) {
             Statement exists_stmt(dst, "SELECT 1 FROM __timefile__ WHERE group_id=? AND symbol_id=? AND period=?");
-            Statement files(src, "SELECT f.id,g.name,s.name,f.period,f.first_time,f.last_time,f.rows,coalesce(v.path,'') "
+            Programs source_programs{src};
+            BlockMapping mapping{source_programs, dst};
+            Statement files(src, "SELECT f.id,g.name,s.name,f.period,f.first_time,f.last_time,f.rows,coalesce(v.path,'')," + block_fields(src) + " "
                                  "FROM __timefile__ f JOIN __group__ g ON g.id=f.group_id "
                                  "JOIN __symbols__ s ON s.id=f.symbol_id "
                                  "LEFT JOIN __volumes__ v ON v.id=f.volume_id "
@@ -259,8 +261,16 @@ Json merge_dataset(const fs::path& target, const fs::path& source, const MergeOp
                 const bool existed = exists_stmt.next();
                 sqlite3_reset(exists_stmt.statement);
 
-                const auto bytes = read_src_payload(src_id, group, symbol, period, vol_path);
-                store.write_blob(gid, group, sid, symbol, period, first_time, last_time, rows, bytes);
+                auto bytes = read_src_payload(src_id, group, symbol, period, vol_path);
+                auto ids = BlockIds::read(files, 8);
+                if (ids.program) {
+                    if (store.packed()) ids = mapping.map(ids, gid);
+                    else {
+                        bytes = source_programs.standalone(std::move(bytes), ids, symbol, rows, first_time, last_time);
+                        ids = {};
+                    }
+                }
+                store.write_blob(gid, group, sid, symbol, period, first_time, last_time, rows, std::move(bytes), ids);
                 ++merged_files;
                 if (existed) ++updated_files;
                 else ++inserted_files;
@@ -332,13 +342,14 @@ Json compact(const fs::path& root, const CompactOptions& options) {
         int period;
         std::optional<int64_t> volume_id;
         std::string volume_path, group_name, symbol_name;
+        int64_t group;
     };
 
     std::vector<Item> candidates;
     std::vector<fs::path> loose_to_remove;
     {
         Statement q(db, "SELECT f.id,f.period,f.first_time,f.last_time,f.rows,"
-                        "f.volume_id,coalesce(v.path,''),g.name,s.name "
+                        "f.volume_id,coalesce(v.path,''),g.name,s.name,g.id "
                         "FROM __timefile__ f JOIN __group__ g ON g.id=f.group_id "
                         "JOIN __symbols__ s ON s.id=f.symbol_id "
                         "LEFT JOIN __volumes__ v ON v.id=f.volume_id");
@@ -348,7 +359,7 @@ Json compact(const fs::path& root, const CompactOptions& options) {
             const auto vpath = q.text(6);
             if (vid && !is_hot_volume(vpath)) continue;
             Item item{q.integer(0), q.integer(2), q.integer(3), q.integer(4),
-                      int(q.integer(1)), vid, vpath, q.text(7), q.text(8)};
+                      int(q.integer(1)), vid, vpath, q.text(7), q.text(8), q.integer(9)};
             if (!vid) {
                 loose_to_remove.push_back(db.root / item.group_name / item.symbol_name /
                                           (std::to_string(item.period) + ".mkp"));
@@ -380,11 +391,22 @@ Json compact(const fs::path& root, const CompactOptions& options) {
         };
     }
 
+    std::optional<Statement> link;
+    if (!loose_to_remove.empty()) {
+        create_index(db);
+        link.emplace(db, "UPDATE __timefile__ SET program_id=?,metadata_id=? WHERE id=?");
+    }
     std::map<std::string, std::unique_ptr<Database>> source_volumes;
     auto read_item = [&](const Item& item) -> std::vector<uint8_t> {
         if (!item.volume_id || item.volume_path.empty()) {
-            return read_file_bytes(db.root / item.group_name / item.symbol_name /
-                                   (std::to_string(item.period) + ".mkp"));
+            auto bytes = read_file_bytes(db.root / item.group_name / item.symbol_name /
+                                         (std::to_string(item.period) + ".mkp"));
+            auto ids = share_block(db, item.group, bytes);
+            ids.bind(*link, 1);
+            link->integer(3, item.id);
+            link->next();
+            sqlite3_reset(link->statement);
+            return bytes;
         }
         auto& vol = source_volumes[item.volume_path];
         if (!vol) {
@@ -401,6 +423,7 @@ Json compact(const fs::path& root, const CompactOptions& options) {
     cold_assignments.reserve(cold_items.size());
 
     try {
+        if (link) db.exec("BEGIN IMMEDIATE");
         for (size_t i = 0; i < cold_items.size(); ++i) {
             const auto& item = *cold_items[i];
             const auto label = item.group_name + "/" + item.symbol_name + "/" + std::to_string(item.period) + ".mkp";
@@ -425,8 +448,8 @@ Json compact(const fs::path& root, const CompactOptions& options) {
         // 先释放所有源热卷只读句柄，确保 Windows 可替换/删除旧热卷文件。
         source_volumes.clear();
 
-        db.exec("BEGIN IMMEDIATE");
-        try {
+        if (!link) db.exec("BEGIN IMMEDIATE");
+        {
             std::map<std::string, int64_t> vol_ids;
             for (const auto& [id, vpath] : cold_assignments) {
                 if (!vol_ids.contains(vpath)) vol_ids[vpath] = ensure_volume(db, vpath);
@@ -454,11 +477,9 @@ Json compact(const fs::path& root, const CompactOptions& options) {
                 sqlite3_reset(del_vol.statement);
             }
             db.exec("COMMIT");
-        } catch (...) {
-            sqlite3_exec(db.db, "ROLLBACK", nullptr, nullptr, nullptr);
-            throw;
         }
     } catch (...) {
+        sqlite3_exec(db.db, "ROLLBACK", nullptr, nullptr, nullptr);
         cold_writer.close(false);
         source_volumes.clear();
         std::error_code ec;

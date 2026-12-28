@@ -21,6 +21,7 @@ using namespace std::chrono;
 struct File {
     int64_t id,group,symbol,period,first,last,rows;
     std::optional<int64_t> volume;
+    BlockIds ids;
 };
 
 struct PackageFiles {
@@ -196,12 +197,22 @@ MkpStats relocate_mkp(Database& output,Volumes& volumes,Volumes& hot_volumes,int
                       PackagePayloads& payloads,const PackageFiles& plan,const PackageOptions& options) {
     MkpStats stats;
     std::map<int64_t,std::vector<int64_t>> by_volume;
+    Statement link(output,"UPDATE __timefile__ SET program_id=?,metadata_id=? WHERE id=?");
     for(const auto& file:plan.entries) {
         auto bytes=payloads.take();
         if(bytes.empty()) {
             Statement remove(output,"DELETE FROM __timefile__ WHERE id=?");
             remove.integer(1,file.id);remove.next();
             continue;
+        }
+        if(!file.ids.program) {
+            auto ids=share_block(output,file.group,bytes);
+            if(ids.program) {
+                ids.bind(link,1);
+                link.integer(3,file.id);
+                link.next();
+                sqlite3_reset(link.statement);
+            }
         }
         const auto path=plan.path(file);
         auto& target=file.last>=hot_from?hot_volumes:volumes;
@@ -221,7 +232,8 @@ MkpStats pack_selected_mkp(Database& input,Database& output,Volumes& volumes,Vol
     const auto& files=plan.entries;
     struct GroupSchema {Json original,output;};
     std::map<int64_t,GroupSchema> schemas;
-    Statement insert(output,"INSERT INTO __timefile__(id,group_id,symbol_id,period,first_time,last_time,rows,volume_id) VALUES(?,?,?,?,?,?,?,?)");
+    Programs programs{input};
+    Statement insert(output,"INSERT INTO __timefile__(id,group_id,symbol_id,period,first_time,last_time,rows,volume_id,program_id,metadata_id) VALUES(?,?,?,?,?,?,?,?,?,?)");
     struct Pending {
         size_t index;
         bool copy;
@@ -238,11 +250,14 @@ MkpStats pack_selected_mkp(Database& input,Database& output,Volumes& volumes,Vol
             const bool copy=file.first>=options.start && file.last<options.end;
             if(copy) pending.push_back({index,true,std::move(bytes),{}});
             else {
-                auto task=[bytes=std::move(bytes),start=options.start,end=options.end]() mutable {
-                    auto table=decode(bytes);
+                auto block=programs.open(bytes,file.ids,plan.symbols.at(file.symbol),file.rows,file.first,file.last);
+                auto task=[bytes=std::move(bytes),block=std::move(block),start=options.start,end=options.end]() mutable {
+                    auto& [header,offset]=block;
+                    Encoding encoding;
+                    auto table=detail::decode_body(bytes,header,offset,nullptr,{},&encoding);
                     slice(table,start,end);
                     if(table.columns.at("time").empty()) return std::vector<uint8_t>{};
-                    return encode(table);
+                    return encode(std::move(table),encoding);
                 };
                 pending.push_back({index,false,{},std::async(options.jobs==1?std::launch::deferred:std::launch::async,std::move(task))});
             }
@@ -252,15 +267,9 @@ MkpStats pack_selected_mkp(Database& input,Database& output,Volumes& volumes,Vol
         const auto& file=files[item.index];
         auto bytes=item.copy?std::move(item.bytes):item.work.get();
         if(bytes.empty()) continue;
-        const auto header=info(bytes);
-        const auto path=plan.path(file);
-        const int64_t last_time=header.at("last_time");
-        auto& target=last_time>=hot_from?hot_volumes:volumes;
-        const auto volume=target.append(output,file.id,bytes,path);
-        insert.integer(1,file.id);insert.integer(2,file.group);insert.integer(3,file.symbol);
-        insert.integer(4,file.period);insert.integer(5,header.at("first_time"));insert.integer(6,last_time);
-        insert.integer(7,header.at("rows"));insert.integer(8,volume);insert.next();
-        sqlite3_reset(insert.statement);
+        auto ids=item.copy?file.ids:BlockIds{};
+        const auto& symbol=plan.symbols.at(file.symbol);
+        auto [header,offset]=programs.open(bytes,ids,symbol,file.rows,file.first,file.last);
         auto [schema_position,new_group]=schemas.try_emplace(file.group);
         auto& [original,group_schema]=schema_position->second;
         if(new_group) {
@@ -277,6 +286,15 @@ MkpStats pack_selected_mkp(Database& input,Database& output,Volumes& volumes,Vol
             } else schema["scale"]=std::max(schema.value("scale",0),descriptor.value("scale",0));
             schema["type"]=descriptor.at("type");
         }
+        if(!ids.program) ids=share_block(output,file.group,bytes,header,offset);
+        const auto path=plan.path(file);
+        const int64_t last_time=header.at("last_time");
+        auto& target=last_time>=hot_from?hot_volumes:volumes;
+        const auto volume=target.append(output,file.id,bytes,path);
+        insert.integer(1,file.id);insert.integer(2,file.group);insert.integer(3,file.symbol);
+        insert.integer(4,file.period);insert.integer(5,header.at("first_time"));insert.integer(6,last_time);
+        insert.integer(7,header.at("rows"));insert.integer(8,volume);ids.bind(insert,9);insert.next();
+        sqlite3_reset(insert.statement);
         stats.rows+=header.at("rows").get<int64_t>();
         if(item.copy)++stats.copied;
         else ++stats.reencoded;
@@ -318,7 +336,7 @@ Json package(const fs::path& source,const fs::path& destination,const PackageOpt
         options.symbols.empty() && options.groups.empty();
     PackageFiles plan;
     {
-        Statement q(input,"SELECT f.id,f.group_id,f.symbol_id,f.period,f.first_time,f.last_time,f.rows,g.name,s.name,v.id,v.path "
+        Statement q(input,"SELECT f.id,f.group_id,f.symbol_id,f.period,f.first_time,f.last_time,f.rows,g.name,s.name,v.id,v.path," + block_fields(input) + " "
                           "FROM __timefile__ f JOIN __group__ g ON g.id=f.group_id "
                           "JOIN __symbols__ s ON s.id=f.symbol_id LEFT JOIN __volumes__ v ON v.id=f.volume_id "
                           "WHERE f.first_time<? AND f.last_time>=? ORDER BY g.name,s.name,f.period,f.id");
@@ -342,7 +360,7 @@ Json package(const fs::path& source,const fs::path& destination,const PackageOpt
                 if(new_path)path->second=q.text(10);
                 if(!path->second.empty())volume=id;
             }
-            plan.entries.push_back({q.integer(0),group,symbol,q.integer(3),q.integer(4),q.integer(5),q.integer(6),volume});
+            plan.entries.push_back({q.integer(0),group,symbol,q.integer(3),q.integer(4),q.integer(5),q.integer(6),volume,BlockIds::read(q,11)});
         }
     }
     bool relocate=false;
@@ -362,6 +380,7 @@ Json package(const fs::path& source,const fs::path& destination,const PackageOpt
         std::optional<Database> output_db(std::in_place,work/"mkt.sqlite",SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE);
         auto& output=*output_db;
         copy_sqlite_file(input,output);
+        create_index(output);
         if(!relocate)output.exec("DELETE FROM __timefile__");
         output.exec("DELETE FROM __volumes__;DELETE FROM __sqlite_partitions__;PRAGMA application_id=0x4d4b5450");
         for(const auto& group:excluded) {
@@ -422,6 +441,9 @@ Json package(const fs::path& source,const fs::path& destination,const PackageOpt
                 sqlite_rows+=records.rows.size();
             }
         }
+        if(!relocate) output.exec(
+            "DELETE FROM __mkp_program__ WHERE id NOT IN (SELECT program_id FROM __timefile__ WHERE program_id IS NOT NULL);"
+            "DELETE FROM __mkp_metadata__ WHERE id NOT IN (SELECT metadata_id FROM __timefile__ WHERE metadata_id IS NOT NULL)");
         output.exec("COMMIT;VACUUM");
         volumes.close();
         hot_volumes.close();

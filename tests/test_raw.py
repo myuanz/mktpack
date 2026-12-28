@@ -9,6 +9,8 @@ def test_exact_roundtrip(tmp_path):
     path = tmp_path / "funding.mkp"
     raw.write(path, table)
     restored = raw.read(path)
+    header = raw.info(path)
+    assert header["symbol"] == "BTCUSDT" and "metadata" not in header
     assert restored["time"].equals(table["time"])
     assert restored["funding_rate"].type == pa.float64()
     assert restored["funding_rate"].to_pylist() == [-0.000001, 0.234567, 0.0]
@@ -18,6 +20,17 @@ def test_exact_roundtrip(tmp_path):
     rewritten = tmp_path / "funding2.mkp"
     raw.write(rewritten, restored)
     assert raw.read(rewritten).equals(restored)
+
+
+def test_explicit_metadata(tmp_path):
+    table = pa.table({"time": [1], "symbol": ["CU2610"]})
+    path = tmp_path / "note.mkp"
+    raw.write(path, table, metadata={})
+    assert "metadata" not in raw.info(path)
+    note = {"correction": {"row": 0, "reason": "时间修订"}}
+    raw.write(path, table, metadata=note)
+    assert raw.info(path)["metadata"] == note
+    assert raw.read(path)["symbol"].to_pylist() == ["CU2610"]
 
 
 def test_sliced_chunks_preserve_exact_values(tmp_path):
@@ -126,7 +139,10 @@ def test_lossy_ratio_and_repeated_merge(tmp_path):
     assert restored["volume"].to_pylist() == [0.0, 1.0, 0.001, 1.0, 1.0]
     assert raw.info(lossless)["version"] == 1
     assert raw.info(path)["version"] == 1
-    assert raw.info(path)["metadata"]["lossy_columns"]["taker_buy_volume"]["ratio_step"] == .001
+    header = raw.info(path)
+    assert "metadata" not in header
+    buy = next(c for c in header["columns"] if c["name"] == "taker_buy_volume")
+    assert buy["layout"] == "ratio_1000" and buy["reference"] == "volume"
     for i in range(3):
         merged = tmp_path / f"merged-{i}.mkp"
         _native.merge([str(path)], str(merged))

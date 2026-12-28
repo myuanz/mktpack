@@ -137,6 +137,8 @@ def test_subset_incremental_tick_import_and_archive(tmp_path):
         assert schema['open_interest'] == {'type': 'real', 'scale': 1}
         assert db.execute("SELECT count(*) FROM sqlite_master WHERE name IN ('__ctp_futures_members__','__ctp_futures_loaded__')").fetchone()[0] == 0
         assert db.execute('SELECT period FROM __timefile__ ORDER BY period').fetchall() == [(20250401,), (20250401,)]
+        assert db.execute('SELECT count(program_id), count(DISTINCT program_id), count(metadata_id) FROM __timefile__').fetchone() == (2, 1, 0)
+        assert db.execute('SELECT count(*) FROM __mkp_metadata__').fetchone() == (0,)
         assert db.execute('SELECT path FROM __volumes__').fetchall() == [('tick/AP2505/2025.data',), ('tick/AP2510/2025.data',)]
     assert not list((root/'tick').rglob('*-*.mkp'))
     packed = tmp_path/'packed'
