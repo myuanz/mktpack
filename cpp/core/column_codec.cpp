@@ -3,8 +3,8 @@
 #include <algorithm>
 #include <bit>
 #include <exception>
+#include <list>
 #include <numeric>
-#include <set>
 #include <tuple>
 
 namespace mktpack::detail {
@@ -15,6 +15,7 @@ using Indices = std::vector<size_t>;
 
 std::vector<InputColumn> input_columns(const Json& descriptions, bool predictive_v1) {
     std::vector<InputColumn> inputs;
+    inputs.reserve(descriptions.size());
     for (const auto& d : descriptions) {
         // v1 盘口按原始整数匹配，价格和数量的各档尺度可以不同。
         ValueType type{ValueKind::Integer};
@@ -28,6 +29,48 @@ std::vector<InputColumn> input_columns(const Json& descriptions, bool predictive
         inputs.push_back({d.at("name"), type});
     }
     return inputs;
+}
+
+// 每个工作线程内复用编译结果。数值计划模板不绑定块参数、共享预测和数据地址。
+struct Compiled {
+    ProgramIR ir;
+    std::map<std::string, size_t> ids;
+    struct Path {
+        std::vector<Choice> choices;
+        NumericPlan numeric;
+    };
+    std::vector<std::vector<Path>> paths;
+
+    explicit Compiled(ProgramIR program) : ir(std::move(program)), paths(ir.columns.size()) {
+        for (size_t i = 0; i < ir.columns.size(); ++i) ids.emplace(ir.columns[i].name, i);
+    }
+
+    NumericPlan numeric(size_t column, std::vector<Choice> choices) {
+        auto& known = paths[column];
+        for (const auto& path : known) if (path.choices == choices) return path.numeric;
+        NumericPlan plan(ir, column, choices);
+        // 覆盖 adaptive 的三种数值候选与三种物理排列。
+        if (known.size() == 9) known.erase(known.begin());
+        known.push_back({std::move(choices), plan});
+        return plan;
+    }
+};
+
+std::shared_ptr<Compiled> compiled(const std::string& source, const std::vector<InputColumn>& inputs) {
+    struct Entry {
+        std::string source;
+        std::shared_ptr<Compiled> program;
+    };
+    thread_local std::list<Entry> cache;
+    for (auto it = cache.begin(); it != cache.end(); ++it) {
+        if (it->source != source || it->program->ir.columns != inputs) continue;
+        cache.splice(cache.begin(), cache, it);
+        return it->program;
+    }
+    auto program = std::make_shared<Compiled>(dsl::detail::compile_ir(parse(source), inputs));
+    cache.push_front({source, program});
+    if (cache.size() > 64) cache.pop_back();
+    return program;
 }
 
 struct Route {
@@ -50,6 +93,7 @@ struct Plan {
     bool sparse = false;
     int mode = -1;
     bool normalize = false;
+    bool fused_zigzag = false;
     bool schema_target = false;
     std::optional<ColumnDependency> ratio;
     std::optional<NumericPlan> numeric;
@@ -62,14 +106,16 @@ struct Plan {
 };
 
 // 沿路径先序访问，每个共享节点只记一次。试写时返回首个尚未指定的选择点。
-const Node* plan_target(Plan& plan, const ProgramIR& ir, const TargetIR& target, Route& route,
+const Node* plan_target(Plan& plan, Compiled& program, const TargetIR& target, Route& route,
                         const ColumnEncoding* options = nullptr, bool estimate = true) {
     Route used;
     std::vector<Choice> choices;
     std::vector<Operand> estimates;
-    std::set<NodeId> visited;
+    const auto& ir = program.ir;
+    std::vector<bool> visited(ir.nodes.size());
     auto visit = [&](auto&& self, Operand ref) -> const Node* {
-        if (!visited.insert(ref.node).second) return nullptr;
+        if (visited[ref.node]) return nullptr;
+        visited[ref.node] = true;
         const auto& n = ir.nodes[ref.node];
         switch (n.op) {
             case Op::Smallest: {
@@ -104,7 +150,7 @@ const Node* plan_target(Plan& plan, const ProgramIR& ir, const TargetIR& target,
         used.candidates.resize(count);
         route = std::move(used);
     } else check(used.candidates == route.candidates && used.layouts == route.layouts, "程序与布局选择不符");
-    plan.numeric.emplace(ir, target.column, choices);
+    plan.numeric = program.numeric(target.column, std::move(choices));
     return nullptr;
 }
 
@@ -134,7 +180,7 @@ struct Trial {
 };
 
 struct Search {
-    const ProgramIR& ir;
+    Compiled& program;
     const TargetIR& target;
     const ColumnEncoding& options;
     std::span<const int64_t> values;
@@ -165,6 +211,7 @@ struct Search {
     std::optional<Layouts> shared_layouts(const Node& branch, size_t slot) const {
         if (branch.type.kind != ValueKind::Bytes) return {};
         Layouts layouts{slot};
+        const auto& ir = program.ir;
         const auto& first = ir.nodes[branch.args.front().node];
         for (size_t i = 0; i < branch.args.size(); ++i) {
             const auto& n = ir.nodes[branch.args[i].node];
@@ -190,7 +237,7 @@ struct Search {
             const auto start = stream.size();
             stream.resize(start + (end - begin));
             const Run run{*plan.numeric, plan.parameters, stream.data() + start};
-            auto i = plan.numeric->shares_prediction() ? begin : execute(mode, {&run, 1}, input, begin, end, false);
+            auto i = execute(mode, {&run, 1}, input, begin, end, false);
             for (; i < end; ++i)
                 stream[start + (i - begin)] = uint64_t(plan.numeric->encode(values[i], i, read, plan.parameters));
             for (auto bits : std::span(stream).subspan(start)) {
@@ -224,7 +271,7 @@ struct Search {
             d = description;
             d["layout"] = "integer";
             d["initial"] = Values(values.begin(), values.begin() + plan.prefix(values.size()));
-            parameter_fields(plan, ir, d, true);
+            parameter_fields(plan, program.ir, d, true);
             if (schema_target && d.contains("parameters")) d.at("prediction").erase("multiplier");
         }
         size_t nonzero = 0;
@@ -280,7 +327,7 @@ struct Search {
                                 std::optional<Layouts> layouts = {}) const {
         Plan plan;
         const bool probe = pass == Pass::Constant;
-        const auto* branch = plan_target(plan, ir, target, route, &options, !probe);
+        const auto* branch = plan_target(plan, program, target, route, &options, !probe);
         if (!branch) {
             if (probe) {
                 if (!plan.sparse || !plan.numeric->is_delta()) return {};
@@ -356,7 +403,7 @@ struct Search {
 };
 
 struct Program {
-    ProgramIR explicit_ir, defaults;
+    std::shared_ptr<Compiled> custom, defaults;
     std::vector<Plan> plans;
     Indices order;
     Backend mode = backend();
@@ -371,14 +418,12 @@ struct Program {
         const size_t rows = header.at("rows");
         auto inputs = input_columns(descriptions, predictive_v1);
         // 两段程序的同行依赖在选定路径后统一检查。
-        explicit_ir = dsl::detail::compile_ir(parse(source.at("source").get_ref<const std::string&>()), inputs);
+        custom = compiled(source.at("source").get_ref<const std::string&>(), inputs);
         const auto count = descriptions.size();
         plans.resize(count);
-        std::map<std::string, size_t> ids;
-        for (size_t i = 0; i < count; ++i)
-            ids.emplace(explicit_ir.columns[i].name, i);
+        const auto& ids = custom->ids;
         std::vector<const TargetIR*> targets(count);
-        for (const auto& target : explicit_ir.targets) targets[target.column] = &target;
+        for (const auto& target : custom->ir.targets) targets[target.column] = &target;
         std::vector<bool> constants(count);
         Encoding fallback;
         std::vector<const int64_t*> data;
@@ -392,8 +437,8 @@ struct Program {
         }
         const ColumnReader read = [&](size_t col, size_t row) { return data[col][row]; };
         for (size_t i = 0; i < count; ++i) inputs[i].name = "c" + std::to_string(i);
-        defaults = dsl::detail::compile_ir(parse(source.at("defaults").get_ref<const std::string&>()), inputs);
-        for (const auto& target : defaults.targets) {
+        defaults = compiled(source.at("defaults").get_ref<const std::string&>(), inputs);
+        for (const auto& target : defaults->ir.targets) {
             check(!targets[target.column], "重复的列编码目标");
             targets[target.column] = &target;
             plans[target.column].schema_target = true;
@@ -414,12 +459,12 @@ struct Program {
                 plan.ratio = ColumnDependency{ids.at(d.at("reference")), 0, {}};
             } else {
                 check(target, "列缺少编码目标");
-                const auto& ir = plan.schema_target ? defaults : explicit_ir;
+                auto& code = plan.schema_target ? *defaults : *custom;
                 if (encoding) {
-                    const auto& name = explicit_ir.columns[id].name;
+                    const auto& name = custom->ir.columns[id].name;
                     const auto& config = plan.schema_target ? fallback : *encoding;
                     const auto& options = config.columns.contains(name) ? config.columns.at(name) : empty;
-                    Search search{ir, *target, options, {data[id], rows}, data, mode, read,
+                    Search search{code, *target, options, {data[id], rows}, data, mode, read,
                                   predictions, d, constants[id], plan.schema_target};
                     auto chosen = search.run(encoding->budget);
                     plan = std::move(chosen.plan);
@@ -427,11 +472,11 @@ struct Program {
                     (*payload)[id] = std::move(chosen.payload);
                 } else {
                     Route route{d.value("candidates", Indices{}), d.value("layouts", Indices{})};
-                    check(!plan_target(plan, ir, *target, route) && d.at("layout") == "integer" &&
+                    check(!plan_target(plan, code, *target, route) && d.at("layout") == "integer" &&
                           plan.sparse == d.contains("nonzero"), "程序与布局选择不符");
                     if (plan.mode != -1 && d.at("size") != 0) check(d.at("mode") == plan.mode, "程序与物理排列不符");
-                    parameter_fields(plan, ir, d, false);
-                    plan.numeric->share_predictions(predictions, plan.parameters);
+                    parameter_fields(plan, code.ir, d, false);
+                    plan.numeric->share_predictions(predictions, plan.parameters, mode == Backend::Interpreter ? 0 : rows);
                 }
             }
             // 纯初值列无需恢复预测。v1 稠密列首行也直接取 first。
@@ -466,13 +511,11 @@ struct Program {
 };
 
 // 稀疏的一阶差分可逐段填充，其余残差留给逐行求逆。
-bool decode_stream(const Plan& plan, ByteSpan bytes, Values& values, const Json& d, bool predictive_v1, Backend mode) {
+bool decode_stream(Plan& plan, ByteSpan bytes, Values& values, const Json& d, bool predictive_v1, Backend mode) {
     const size_t rows = values.size();
     // v1 的稠密流含首行占位，原值来自 first，连 direct 和 reference 也如此。
     const auto prefix = predictive_v1 && !plan.sparse ? 0 : plan.prefix(rows);
-    if (predictive_v1) {
-        if (rows) values.front() = d.at("first");
-    } else if (!plan.ratio) {
+    if (!predictive_v1 && !plan.ratio) {
         const auto& initial = d.at("initial");
         check(initial.is_array() && initial.size() == prefix, "初值个数与路径不符");
         std::copy(initial.begin(), initial.end(), values.begin());
@@ -481,7 +524,17 @@ bool decode_stream(const Plan& plan, ByteSpan bytes, Values& values, const Json&
     check(nonzero <= rows - prefix && nonzero <= SIZE_MAX / 2, "非零项计数错误");
     const auto count = plan.sparse ? nonzero * 2 : rows - prefix;
     if (!predictive_v1) check((count == 0) == (d.at("size") == 0), "载荷长度与布局不符");
-    const auto* stream = count || d.at("size") != 0 ? unpack_stream(bytes, plan.offset, d, count) : nullptr;
+    __int128 divisor = 1;
+    if (!plan.ratio) {
+        divisor = predictive_v1 ? __int128(d.at("factor").get<int64_t>()) : d.at("factor").get<uint64_t>();
+        if (!predictive_v1)
+            check(divisor && divisor <= (uint64_t(1) << 63) && (plan.normalize || divisor == 1), "整数流因数错误");
+        // 无需乘回因数的稠密流直接展开到目标列，在预测求逆时一并解 ZigZag。
+        plan.fused_zigzag = divisor == 1 && !plan.sparse && !plan.numeric->is_direct() && mode != Backend::Interpreter;
+    }
+    auto* target = plan.fused_zigzag && count ? reinterpret_cast<uint64_t*>(values.data() + prefix) : nullptr;
+    const auto* stream = count || d.at("size") != 0 ? unpack_stream(bytes, plan.offset, d, count, target) : nullptr;
+    if (predictive_v1 && rows) values.front() = d.at("first");
     if (plan.ratio) {
         const bool centered = d.value("centered", false);
         for (size_t i = 0; i < rows; ++i) {
@@ -490,10 +543,8 @@ bool decode_stream(const Plan& plan, ByteSpan bytes, Values& values, const Json&
         }
         return true;
     }
-    const __int128 divisor = predictive_v1 ? __int128(d.at("factor").get<int64_t>()) : d.at("factor").get<uint64_t>();
-    if (!predictive_v1)
-        check(divisor && divisor <= (uint64_t(1) << 63) && (plan.normalize || divisor == 1), "整数流因数错误");
     if (!plan.sparse) {
+        if (plan.fused_zigzag) return true;
         const size_t skip = predictive_v1 ? 1 : 0;
         if (skip < count)
             restore_residuals(mode, stream + skip, values.data() + prefix + skip, count - skip, divisor);
@@ -524,13 +575,9 @@ bool decode_stream(const Plan& plan, ByteSpan bytes, Values& values, const Json&
 std::vector<Indices> groups(const Program& program, const Indices& restore) {
     if (program.mode == Backend::Interpreter) return {restore};
     const auto count = program.plans.size();
-    Indices number(count), low(count), component(count), stack, shared;
+    Indices number(count), low(count), component(count), stack;
     std::vector<bool> active(count);
-    for (auto id : restore) {
-        active[id] = true;
-        const auto& plan = program.plans[id];
-        if (plan.numeric && plan.numeric->shares_prediction()) shared.push_back(id);
-    }
+    for (auto id : restore) active[id] = true;
     size_t next = 0, group = 0;
     auto visit = [&](auto&& self, size_t id) -> void {
         number[id] = low[id] = ++next;
@@ -544,14 +591,7 @@ std::vector<Indices> groups(const Program& program, const Indices& restore) {
         };
         const auto& plan = program.plans[id];
         if (plan.ratio) edge(plan.ratio->column);
-        else {
-            for (const auto& dep : plan.numeric->path().dependencies) edge(dep.column);
-            // 共享预测的消费者在同一行复用解释器缓存。
-            if (plan.numeric->shares_prediction()) {
-                if (id == shared.front()) for (auto other : shared) edge(other);
-                else edge(shared.front());
-            }
-        }
+        else for (const auto& dep : plan.numeric->path().dependencies) edge(dep.column);
         if (low[id] != number[id]) return;
         for (;;) {
             const auto top = stack.back();
@@ -580,8 +620,10 @@ void restore_columns(const Program& program, const Indices& restore, const std::
                     const auto& plan = program.plans[id];
                     auto& value = (*output[id])[row];
                     if (plan.ratio) value = checked(__int128(value) * read(plan.ratio->column, row));
-                    else if (row >= plan.numeric->path().lookback)
+                    else if (row >= plan.numeric->path().lookback) {
+                        if (plan.fused_zigzag) value = unzz(uint64_t(value));
                         value = plan.numeric->decode(value, row, read, plan.parameters);
+                    }
                 }
             }
         };
@@ -590,8 +632,8 @@ void restore_columns(const Program& program, const Indices& restore, const std::
         std::vector<Run> runs;
         for (auto id : group) {
             const auto& plan = program.plans[id];
-            if (plan.ratio || plan.numeric->shares_prediction()) break;
-            runs.push_back({*plan.numeric, plan.parameters, output[id]->data() + begin});
+            if (plan.ratio) break;
+            runs.push_back({*plan.numeric, plan.parameters, output[id]->data() + begin, plan.fused_zigzag});
         }
         if (runs.size() != group.size()) {
             interpret(first, rows);
@@ -633,8 +675,8 @@ Table decode_columns(ByteSpan bytes, Json& header, size_t offset, const std::vec
     Indices restore;
     for (auto id : program.order) {
         const auto& d = descriptions[id];
-        const auto& plan = program.plans[id];
-        const auto& name = program.explicit_ir.columns[id].name;
+        auto& plan = program.plans[id];
+        const auto& name = program.custom->ir.columns[id].name;
         auto& values = plan.selected ? table.columns[name] : scratch.emplace_back();
         values.resize(rows);
         output[id] = &values;

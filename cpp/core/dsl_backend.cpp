@@ -1,6 +1,7 @@
 #include "dsl_backend.hpp"
 #include "column_codec.hpp"
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 
 #ifdef MKTPACK_X86_JIT
@@ -27,7 +28,7 @@ namespace {
 // 只把操作及档位数作为代码缓存键。列、历史起点、字面量和参数均在调用时绑定。
 enum class Code {
     Load, Constant, Add, Sub, ReverseSub, Mul, CheckedAdd, CheckedSub, CheckedMul,
-    Divide, Min, Max, Match, MatchNonzero, Scan, Store
+    Divide, Min, Max, Match, MatchNonzero, Unzigzag, Scan, Save, Store
 };
 
 struct Instruction {
@@ -55,7 +56,8 @@ class Lowering {
 
     const Node& node(Operand ref) const { return ir.nodes[ref.node]; }
     std::size_t scale(Operand ref) const { return node(ref).type.scale; }
-    std::uintptr_t column(ColumnId id, std::size_t history) const {
+    std::uintptr_t column(ColumnId id, std::size_t history) {
+        if (history && id == plan.path().column) recurs = true;
         return reinterpret_cast<std::uintptr_t>(columns[id] + (begin - history));
     }
 
@@ -189,37 +191,58 @@ class Lowering {
     }
 
 public:
+    using Predictions = std::vector<SharedPredictions::Prediction*>;
     std::vector<Instruction>& instructions;
     std::vector<std::uintptr_t>& args;
     bool checked = false;
     bool vectorize = true;
     bool matches = false;
+    bool recurs = false;
 
     Lowering(const Run& execution, Inputs inputs, std::size_t first,
              std::vector<Instruction>& code, std::vector<std::uintptr_t>& bindings)
         : columns(inputs), begin(first), run(execution), plan(run.plan), ir(*plan.program_),
           instructions(code), args(bindings) {}
 
-    void lower(bool inverse, bool single) {
+    void lower(bool inverse, bool single, std::size_t end, Predictions& produced) {
         const auto id = plan.path().column;
         emit(Code::Load);
         args.push_back(column(id, 0));
+        if (run.fused_zigzag) emit(Code::Unzigzag);
         auto apply = [&](const NumericPlan::Step& step) {
-            expression(step.prediction, 0, false);
-            align(scale(step.prediction), ir.columns[id].type.scale, false);
+            auto* cached = step.shared.get();
+            if (inverse && step.shared.use_count() == 1) cached = nullptr;
+            if (cached && cached->values.empty()) throw Unsupported{};
+            // 同组的前一列已逐行写入，其他组或之前试压的结果须覆盖整段才可直接读。
+            if (cached && (std::find(produced.begin(), produced.end(), cached) != produced.end() ||
+                           std::all_of(cached->valid.begin() + begin, cached->valid.begin() + end,
+                                       [](bool valid) { return valid; }))) {
+                emit(Code::Load);
+                args.push_back(reinterpret_cast<std::uintptr_t>(cached->values.data() + begin));
+            } else {
+                expression(step.prediction, 0, false);
+                align(scale(step.prediction), ir.columns[id].type.scale, false);
+                if (cached) {
+                    emit(Code::Save);
+                    args.push_back(reinterpret_cast<std::uintptr_t>(cached->values.data() + begin));
+                    produced.push_back(cached);
+                }
+            }
             switch (step.op) {
                 case NumericPlan::Adjustment::Add: emit(inverse ? Code::Sub : Code::Add); break;
                 case NumericPlan::Adjustment::Subtract: emit(inverse ? Code::Add : Code::Sub); break;
                 case NumericPlan::Adjustment::ReverseSubtract: emit(Code::ReverseSub); break;
             }
         };
-        if (inverse && single && plan.is_delta()) {
-            emit(Code::Scan);
-            args.push_back(column(id, 1));
-        } else if (inverse) {
-            for (const auto& dep : plan.path().dependencies)
-                if (dep.column == id) vectorize = false;
-            for (const auto& step : plan.steps_) apply(step);
+        if (inverse) {
+            // x - x' - p 先恢复本行增量，再做前缀和。p 自身依赖历史 x 时仍须逐行恢复。
+            const bool scan = single && plan.ends_with_delta();
+            for (size_t i = 0; i < plan.steps_.size() - scan; ++i) apply(plan.steps_[i]);
+            vectorize &= !recurs;
+            if (scan) {
+                emit(Code::Scan);
+                args.push_back(column(id, 1));
+            }
         } else {
             for (auto it = plan.steps_.rbegin(); it != plan.steps_.rend(); ++it) apply(*it);
         }
@@ -240,8 +263,7 @@ struct CodePages : Xbyak::Allocator {
 CodePages pages;
 #endif
 
-// 叶函数只使用两种 ABI 共有的易失寄存器。rcx 指向绑定数组，r8 为行数，r9 为行号。
-// 表达式栈顶两项轮换使用寄存器，较深的中间值留在绑定数组尾部。
+// rcx 指向绑定数组，r8 为行数，r9 为行号。表达式栈轮换使用寄存器，溢出部分留在绑定数组尾部。
 class Kernel : public Xbyak::CodeGenerator {
     Xbyak::Label done;
 
@@ -327,18 +349,19 @@ class Kernel : public Xbyak::CodeGenerator {
 
     template<bool Vector>
     void loop(std::span<const Instruction> ops, std::size_t bindings) {
+        const bool scan = ops[ops.size() - 2].code == Code::Scan;
+        const size_t slots = Vector && scan ? 3 : 4;
         auto reg = [&](std::size_t i) {
-            if constexpr (Vector) return i % 2 ? ymm1 : ymm0;
-            else return i % 2 ? r11 : r10;
+            if constexpr (Vector) return std::array{ymm0, ymm1, ymm5, ymm4}[i % slots];
+            else return std::array{r10, r11, rsi, rbx}[i % slots];
         };
         auto spill = [&](std::size_t depth) {
-            extra = std::max(extra, (depth - 1) * 4);
-            return ptr[rcx + bindings * 8 + (depth - 2) * 32];
+            extra = std::max(extra, (depth - slots + 1) * 4);
+            return ptr[rcx + bindings * 8 + (depth - slots) * 32];
         };
-        // 一阶差分独占循环。跨向量传递末值，避免从刚写回的数组重读。
-        if (ops.size() == 3 && ops[1].code == Code::Scan) {
-            if constexpr (Vector) vpbroadcastq(ymm4, input(1));
-            else mov(r11, input(1));
+        if (scan) {
+            if constexpr (Vector) vpbroadcastq(ymm4, input(bindings - 2));
+            else mov(rdi, input(bindings - 2));
         }
         Xbyak::Label again;
         L(again);
@@ -346,7 +369,7 @@ class Kernel : public Xbyak::CodeGenerator {
         for (auto op : ops) {
             if (op.code == Code::Load || op.code == Code::Constant) {
                 const auto dst = reg(depth);
-                if (depth >= 2) {
+                if (depth >= slots) {
                     if constexpr (Vector) vmovdqu(spill(depth), dst);
                     else mov(spill(depth), dst);
                 }
@@ -373,6 +396,19 @@ class Kernel : public Xbyak::CodeGenerator {
                         mov(top, rax);
                     } else throw Unsupported{};
                     break;
+                case Code::Unzigzag:
+                    if constexpr (Vector) {
+                        vpxor(ymm2, ymm2, ymm2);
+                        vpsllq(ymm3, top, 63);
+                        vpcmpgtq(ymm3, ymm2, ymm3);
+                        vpsrlq(top, top, 1);
+                        vpxor(top, top, ymm3);
+                    } else {
+                        shr(top, 1);
+                        sbb(rax, rax);
+                        xor_(top, rax);
+                    }
+                    break;
                 case Code::Scan:
                     if constexpr (Vector) {
                         // 两个 128 位半段分别求前缀和，再把低半段的和传到高半段。
@@ -385,20 +421,21 @@ class Kernel : public Xbyak::CodeGenerator {
                         vpaddq(top, top, ymm4);
                         vpermq(ymm4, top, 0xff);
                     } else {
-                        add(top, r11);
-                        mov(r11, top);
+                        add(top, rdi);
+                        mov(rdi, top);
                     }
                     ++arg;
                     break;
+                case Code::Save:
                 case Code::Store:
                     if constexpr (Vector) vmovdqu(input(arg++), top);
                     else mov(input(arg++), top);
-                    --depth;
+                    if (op.code == Code::Store) --depth;
                     break;
                 default:
                     binary(op.code, reg(depth - 2), top);
                     --depth;
-                    if (depth >= 2) {
+                    if (depth >= slots) {
                         if constexpr (Vector) vmovdqu(reg(depth), spill(depth));
                         else mov(reg(depth), spill(depth));
                     }
@@ -414,6 +451,14 @@ public:
     std::size_t extra = 0;
     using Function = std::size_t(*)(std::uintptr_t*, std::size_t);
 
+#ifdef __clang__
+    // JIT 入口前没有 Clang UBSan 为静态函数生成的类型签名。
+    __attribute__((no_sanitize("function")))
+#endif
+    std::size_t run(std::uintptr_t* args, std::size_t rows) const {
+        return getCode<Function>()(args, rows);
+    }
+
     Kernel(std::span<const Instruction> ops, std::size_t bindings, bool vectorize)
 #ifdef _WIN32
         : CodeGenerator(4096, Xbyak::AutoGrow, &pages) {
@@ -422,7 +467,10 @@ public:
 #endif
         setDefaultJmpNEAR(true);
         endbr64();
+        push(rbx);
 #ifdef _WIN32
+        push(rdi);
+        push(rsi);
         mov(r8, rdx);
 #else
         mov(rcx, rdi);
@@ -443,6 +491,11 @@ public:
         }
         loop<false>(ops, bindings);
         L(done);
+#ifdef _WIN32
+        pop(rsi);
+        pop(rdi);
+#endif
+        pop(rbx);
         mov(rax, r9);
         ret();
         readyRE();
@@ -457,13 +510,14 @@ std::size_t invoke(std::span<const Run> runs, Inputs columns, std::size_t begin,
     using Shape = std::pair<bool, std::vector<Instruction>>;
     Shape shape;
     std::vector<std::uintptr_t> args;
+    Lowering::Predictions produced;
     bool matches = false;
     vectorize &= runs.size() == 1;
     for (const auto& run : runs) {
         Lowering operation(run, columns, begin, shape.second, args);
-        operation.lower(inverse, runs.size() == 1);
+        operation.lower(inverse, runs.size() == 1, end, produced);
         // 组内不能在写过部分列后重试当前行。
-        if (operation.checked && runs.size() != 1) return begin;
+        if (operation.checked && &run != runs.data()) return begin;
         vectorize &= operation.vectorize && !operation.checked;
         matches |= operation.matches;
     }
@@ -478,7 +532,9 @@ std::size_t invoke(std::span<const Run> runs, Inputs columns, std::size_t begin,
     }
     const auto& kernel = *found->second;
     args.resize(args.size() + kernel.extra);
-    const auto count = kernel.getCode<Kernel::Function>()(args.data(), end - begin);
+    const auto count = kernel.run(args.data(), end - begin);
+    // 溢出回退时，当前行可能只写了部分中间值。
+    for (auto* p : produced) std::fill_n(p->valid.begin() + begin, count, true);
     const auto wide = vectorize ? count / 4 * 4 : 0;
     execution_stats.scalar_rows += count - wide;
     execution_stats.vector_rows += wide;

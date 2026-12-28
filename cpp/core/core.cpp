@@ -75,7 +75,7 @@ size_t stream_size(size_t count,int mode,int bits) {
     return mode==0 ? ((count+7)/8)*bits : count*8;
 }
 
-const uint64_t* unpack_stream(ByteSpan bytes, size_t offset, const Json& descriptor, size_t rows) {
+const uint64_t* unpack_stream(ByteSpan bytes, size_t offset, const Json& descriptor, size_t rows, uint64_t* output) {
     const size_t size=descriptor.at("size"),raw_size=descriptor.at("raw_size");
     const int bits=descriptor.at("bits"),mode=descriptor.at("mode");
     check(offset<=bytes.size() && size<=bytes.size()-offset,"载荷截断");
@@ -104,7 +104,7 @@ const uint64_t* unpack_stream(ByteSpan bytes, size_t offset, const Json& descrip
     uint8_t* raw=scratch.ensure_raw(std::max<size_t>(1,raw_size));
     const auto size_read=ZSTD_decompressDCtx(scratch.dctx.get(),raw,raw_size,bytes.data()+offset,size);
     check(!ZSTD_isError(size_read) && size_read==raw_size,"解压失败");
-    uint64_t* output=scratch.ensure_out(std::max<size_t>(1,rows));
+    if (!output) output=scratch.ensure_out(std::max<size_t>(1,rows));
     if (!rows) return output;
     if (mode==0) {
         const size_t plane=(rows+7)/8;

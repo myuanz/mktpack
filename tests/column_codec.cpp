@@ -109,6 +109,44 @@ void paths() {
     expect(decode(adaptive).columns == t.columns, "物理排列选择未写回");
 }
 
+void program_bindings() {
+    auto t = sample({15, 33, -50});
+    t.schema["x"] = {{"type", "real"}, {"scale", 2}};
+    t.columns["p"] = {2, -5, 9};
+    t.schema["p"] = {{"type", "real"}, {"scale", 1}};
+    Encoding options{"x { return x - p * @k }"};
+    auto check = [&](int scale, int k, Values expected) {
+        t.schema["p"]["scale"] = scale;
+        options.columns["x"].parameters["k"] = k;
+        auto bytes = encode(t, options);
+        expect(residuals(bytes) == expected && decode(bytes, {"x"}).columns.at("x") == t.columns.at("x"),
+               "同一程序应按列尺度和本块参数绑定");
+        return bytes;
+    };
+    auto first = check(1, 2, {-25, 133, -230});
+    check(2, 3, {9, 48, -77});
+    check(1, -1, {35, -17, 40});
+    t.schema["p"]["scale"] = 3;
+    reject([&] { encode(t, options); });
+    t.schema["p"] = {{"type", "timestamp"}};
+    reject([&] { encode(t, options); });
+    t.columns.erase("p");
+    t.schema.erase("p");
+    t.columns["q"] = {2, -5, 9};
+    t.schema["q"] = {{"type", "real"}, {"scale", 1}};
+    reject([&] { encode(t, options); });
+    expect(decode(first).columns.at("x") == t.columns.at("x"), "失败的绑定不得影响前一数据块");
+
+    auto prices = sample({3, 10, 25, 44});
+    Encoding choices{"x {return smallest[x,x-1,x-2,x-3,x-4,x-5,x-6,x-7,x-8,x-9,x-10]}"};
+    for (size_t branch = 0; branch < 11; ++branch) {
+        choices.columns["x"].candidates = {branch};
+        const auto encoded = encode(prices, choices);
+        expect(residuals(encoded)[0] == 3 - int64_t(branch) && decode(encoded).columns == prices.columns,
+               "路径切换后应按当前候选计算");
+    }
+}
+
 void boundaries() {
     for (Values values : {Values{}, Values{7}, Values{7, 8}}) {
         auto t = sample(values);
@@ -909,6 +947,7 @@ int main(int argc, char**) {
         return 0;
     }
     paths();
+    program_bindings();
     boundaries();
     estimates();
     selection();

@@ -309,16 +309,12 @@ NumericPlan::NumericPlan(const ProgramIR& program, const TargetIR& target, std::
     }
 }
 
-bool NumericPlan::is_delta() const {
-    if (steps_.size() != 1 || steps_.front().op != Adjustment::Subtract) return false;
-    const auto& prediction = program_->nodes[peel(*program_, choices_, steps_.front().prediction).node];
+bool NumericPlan::ends_with_delta() const {
+    if (steps_.empty() || steps_.back().op != Adjustment::Subtract) return false;
+    const auto& prediction = program_->nodes[peel(*program_, choices_, steps_.back().prediction).node];
     if (prediction.op != Op::History) return false;
     const auto& input = program_->nodes[peel(*program_, choices_, prediction.args.front()).node];
     return input.op == Op::Column && input.column == path_.column;
-}
-
-bool NumericPlan::shares_prediction() const {
-    return std::any_of(steps_.begin(), steps_.end(), [](const auto& step) { return bool(step.shared); });
 }
 
 std::int64_t NumericPlan::parameter(Operand ref, const BlockParameters& parameters) const {
@@ -363,7 +359,7 @@ BlockParameters NumericPlan::bind(std::size_t rows, const ColumnReader& read,
 }
 
 void NumericPlan::share_predictions(SharedPredictions& cache, const BlockParameters& parameters,
-                                    std::size_t write_rows) {
+                                    std::size_t rows) {
     const auto& nodes = program_->nodes;
     const auto scale = program_->columns[path_.column].type.scale;
     for (auto& step : steps_) {
@@ -396,8 +392,8 @@ void NumericPlan::share_predictions(SharedPredictions& cache, const BlockParamet
         step.shared = entry.lock();
         if (!step.shared) {
             step.shared = std::make_shared<SharedPredictions::Prediction>();
-            step.shared->values.resize(write_rows);
-            step.shared->valid.resize(write_rows);
+            step.shared->values.resize(rows);
+            step.shared->valid.resize(rows);
             entry = step.shared;
         }
     }

@@ -159,6 +159,59 @@ void arithmetic() {
     }
 }
 
+void shared_mid() {
+    auto table = sample(1031, 17);
+    // 加法溢出后，中间价仍能用 int128 计算。后续消费者须读到完整结果。
+    table.columns["p1"][397] = table.columns["p2"][397] = INT64_MAX;
+    for (auto body : {"a {return a-mid} b {return b-mid}",
+                      "a {return a-mid-b'} b {return b-mid-a'}",
+                      "a {return a-mid-a''} b {return b-mid}"}) {
+        Encoding e{std::string("p1 {return p1} p2 {return p2} mid=trunc((p1+p2)/2,0) ") + body};
+        select_backend("interpreter");
+        const auto bytes = encode(table, e);
+        for (auto name : {"jit", "auto"}) {
+            const auto mode = select_backend(name);
+            expect(encode(table, e) == bytes, "共享预测的编码与解释器不一致");
+            for (auto fields : {std::vector<std::string>{"a", "b"}, {"b", "a"}, {"a"}}) {
+                execution_stats = {};
+                const auto decoded = decode(bytes, fields);
+                for (auto& field : fields)
+                    expect(decoded.columns.at(field) == table.columns.at(field), "共享预测的投影或溢出回退错误");
+                if (mode != Backend::Interpreter && fields.size() == 2)
+                    expect(execution_stats.scalar_rows >= 395, "共享预测未使用 JIT");
+                if (mode == Backend::Avx2 && fields.size() == 2 && std::string_view(body).find('\'') == std::string_view::npos)
+                    expect(execution_stats.vector_rows == 1028, "第二列应跳过除法并向量化读取共享预测");
+            }
+        }
+    }
+}
+
+void predicted_delta() {
+    for (size_t n : {4, 5, 8, 9, 32, 35}) {
+        Table t;
+        for (auto name : {"time", "x", "price", "volume"}) t.schema[name] = {{"type", "integer"}};
+        for (size_t i = 0; i < n; ++i) {
+            t.columns["time"].push_back(i);
+            t.columns["x"].push_back(i % 2 ? INT64_MAX - int64_t(i) : INT64_MIN + int64_t(i));
+            t.columns["price"].push_back(i == 3 ? INT64_MAX : int64_t(i) - 17);
+            t.columns["volume"].push_back(i * i);
+        }
+        for (auto prediction : {"price * (volume-volume') * 17", "x' * price", "(price * 17) / 3"}) {
+            Encoding e{"price {return price} volume {return volume} x {return x-x'-" + std::string(prediction) + "}"};
+            select_backend("interpreter");
+            auto bytes = encode(t, e);
+            for (auto name : {"jit", "auto"}) {
+                const auto mode = select_backend(name);
+                expect(decode(bytes, {"x"}).columns.at("x") == t.columns.at("x"), "预测差分的前缀和或尾部错误");
+                if (mode == Backend::Avx2) {
+                    auto wide = std::string_view(prediction).starts_with("price") ? (n - 1) / 4 * 4 : 0;
+                    expect(execution_stats.vector_rows == wide, "预测中有历史递推或溢出检查时不可向量化");
+                }
+            }
+        }
+    }
+}
+
 void legacy() {
     Json header{{"version", 1}, {"rows", 7}, {"codec", "predictive"}, {"metadata", Json::object()}};
     std::vector<detail::Bytes> streams;
@@ -203,6 +256,8 @@ int main() {
     differential(29, -13, true);
     for (size_t i = 0; i <= 12; ++i) differential(i, 1);
     arithmetic();
+    shared_mid();
+    predicted_delta();
     legacy();
     const auto mode = select_backend("auto");
     std::cout << "后端 " << (mode == Backend::Avx2 ? "AVX2" : mode == Backend::Jit ? "JIT" : "解释器") << '\n';

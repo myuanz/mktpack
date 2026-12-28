@@ -21,6 +21,7 @@ struct Run {
     const NumericPlan& plan;
     const BlockParameters& parameters;
     void* output; // 本段首个结果，编码为 uint64 位型，解码原地写入 int64
+    bool fused_zigzag = false;
 };
 
 // 返回首个仍需解释器处理的行号。递推组按同行拓扑序传入。

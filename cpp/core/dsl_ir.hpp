@@ -28,6 +28,7 @@ struct ValueType {
 struct InputColumn {
     std::string name;
     ValueType type;
+    bool operator==(const InputColumn&) const = default;
 };
 
 enum class Op {
@@ -68,6 +69,7 @@ struct ProgramIR {
 struct Choice {
     NodeId node;
     std::size_t index;
+    bool operator==(const Choice&) const = default;
 };
 
 struct TargetSelection {

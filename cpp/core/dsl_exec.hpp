@@ -17,9 +17,10 @@ struct CandidateError : std::runtime_error {
 using ColumnReader = std::function<std::int64_t(ColumnId, std::size_t)>;
 using BlockParameters = std::map<NodeId, std::int64_t>;
 
-// 每块单独绑定。读按行执行，写按列试压，落选方案随计划释放预测列。
+// 逐行执行只留当前行，整列执行和分段试压按行记录已算出的预测。
 class SharedPredictions {
     friend class NumericPlan;
+    friend class Lowering;
     using Key = std::tuple<const ProgramIR*, NodeId, std::size_t, std::size_t, std::vector<std::int64_t>>;
     struct Prediction {
         std::size_t row = SIZE_MAX;
@@ -47,6 +48,7 @@ class NumericPlan {
     std::vector<Step> steps_;
 
     NumericPlan(const ProgramIR& program, const TargetIR& target, std::span<const Choice> choices);
+    bool ends_with_delta() const;
     std::int64_t parameter(Operand ref, const BlockParameters& parameters) const;
     std::int64_t run(std::int64_t input, std::size_t row, const ColumnReader& read,
                      const BlockParameters& parameters, bool inverse) const;
@@ -58,11 +60,10 @@ public:
     const TargetPath& path() const { return path_; }
     Operand residual() const { return residual_; }
     bool is_direct() const { return steps_.empty(); }
-    bool is_delta() const;
-    bool shares_prediction() const;
+    bool is_delta() const { return steps_.size() == 1 && ends_with_delta(); }
     BlockParameters bind(std::size_t rows, const ColumnReader& read,
                          const std::map<std::string, std::int64_t>& overrides) const;
-    void share_predictions(SharedPredictions& cache, const BlockParameters& parameters, std::size_t write_rows = 0);
+    void share_predictions(SharedPredictions& cache, const BlockParameters& parameters, std::size_t rows = 0);
     // 参数以当前目标的槽编号绑定。未绑定的常量参数使用其 DSL 定义。
     std::int64_t encode(std::int64_t value, std::size_t row, const ColumnReader& read,
                         const BlockParameters& parameters = {}) const;
