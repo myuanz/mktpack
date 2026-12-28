@@ -106,15 +106,15 @@ void order_book() {
 void strategies() {
     const auto program = parse(R"(
         adaptive(x, residual) {
-            a = smallest[residual, x - x', x]
+            a = minimize!(residual, x - x', x)
             b = zigzag(gcd(a))
-            c = smallest[sparse(b), bitplane(b), byteplane(b)]
+            c = minimize!(sparse(b), bitplane(b), byteplane(b))
             return zstd(c)
         }
 
         occasional(x) {
             d = zigzag(gcd(x - x'))
-            return smallest[sparse(d), bitplane(d), byteplane(d)]
+            return minimize!(sparse(d), bitplane(d), byteplane(d))
         }
 
         highest_price { return occasional(highest_price) }
@@ -123,13 +123,19 @@ void strategies() {
     expect(adaptive.name.text == "adaptive" && adaptive.parameters.at(1).text == "residual", "策略形参");
     const auto& definitions = adaptive.body.definitions;
     const auto& candidates = definitions.at(0).value;
-    expect(candidates.kind == Kind::Smallest && candidates.args.size() == 3 &&
+    expect(candidates.kind == Kind::Minimize && candidates.token.text == "minimize!" &&
+           candidates.args.size() == 3 &&
            candidates.args[0].token.text == "residual" && candidates.args[1].kind == Kind::Subtract &&
            candidates.args[2].token.text == "x", "数值候选顺序");
     const auto& layout = definitions.at(2).value;
     expect(layout.args.at(0).token.text == "sparse" && layout.args.at(1).token.text == "bitplane" &&
            layout.args.at(2).token.text == "byteplane", "物理排列顺序");
-    expect(std::get<Strategy>(program.statements.at(1)).body.result.kind == Kind::Smallest, "直接返回候选列表");
+    expect(std::get<Strategy>(program.statements.at(1)).body.result.kind == Kind::Minimize, "直接返回候选列表");
+
+    const auto nested = parse("minimize = [x,y] a = minimize!(get(minimize,0,x), minimize!(x,y))");
+    const auto& decision = std::get<Definition>(nested.statements.at(1)).value;
+    expect(decision.kind == Kind::Minimize && decision.args.at(0).kind == Kind::Call &&
+           decision.args.at(1).kind == Kind::Minimize, "区分普通调用与嵌套的编码决策");
 }
 
 void grouping() {
@@ -208,7 +214,7 @@ int main() {
     strategies();
     grouping();
     comments_and_unicode();
-    const auto program = parse("a=smallest[\n  _x, _x, 001, 9223372036854775808]");
+    const auto program = parse("a=minimize!(\n  _x, _x, 001, 9223372036854775808)");
     const auto& args = std::get<Definition>(program.statements.at(0)).value.args;
     expect(args.size() == 4 && args[0].token.text == "_x" && args[1].token.text == "_x", "重复候选");
     expect(args[0].token.at.line == 2 && args[0].token.at.column == 3, "引用源码位置");
@@ -220,8 +226,11 @@ int main() {
     reject("s(x y) { return x }", 1, 5);
     reject("a=f(x y)", 1, 7);
     reject("a=[x y]", 1, 6);
-    reject("a=smallest(x,y)", 1, 11);
-    reject("a=smallest[x,]", 1, 14);
+    reject("a=smallest[x,y]", 1, 11);
+    reject("a=minimize!(x,)", 1, 15);
+    reject("a=minimize!()", 1, 13);
+    reject("a=minimize![x,y]", 1, 12);
+    reject("a=f!(x)", 1, 4);
     reject("a=(1+2]", 1, 7);
     reject("a=1b=2", 1, 4);
     reject("x {\r\n  return\r\n}", 3, 1);

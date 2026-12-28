@@ -16,7 +16,7 @@ detail::PathChoices::PathChoices(const ProgramIR& ir, Position at, std::span<con
     for (auto [id, index] : selected) {
         if (id >= ir.nodes.size()) throw CompileError(at, "未知候选节点");
         const auto& n = ir.nodes[id];
-        if (n.op != Op::Smallest || index >= n.args.size())
+        if (n.op != Op::Minimize || index >= n.args.size())
             throw CompileError(n.at, "候选编号无效");
         if (!choices.emplace(id, index).second) throw CompileError(n.at, "重复的候选选择");
     }
@@ -267,9 +267,9 @@ public:
         // 库策略单独绑定，调用者的局部定义不会改变其实现。
         static const auto adaptive = parse(R"(
             adaptive(x, residual) {
-                a = smallest[residual, x - x', x]
+                a = minimize!(residual, x - x', x)
                 b = zigzag(gcd(a))
-                c = smallest[sparse(b), bitplane(b), byteplane(b)]
+                c = minimize!(sparse(b), bitplane(b), byteplane(b))
                 return zstd(c)
             }
         )");
@@ -526,7 +526,7 @@ class Compiler {
                 }
                 type.extent = args.size();
                 return emit(Op::Vector, type, token.at, std::move(args));
-            case E::Smallest:
+            case E::Minimize:
                 for (auto arg : args) {
                     auto next = node(arg).type;
                     if (type == next && !type.extent && type.kind != Kind::Quotient) continue;
@@ -541,9 +541,9 @@ class Compiler {
                             continue;
                         }
                     }
-                    throw CompileError(arg.at, "smallest 候选类型冲突");
+                    throw CompileError(arg.at, "minimize! 候选类型冲突");
                 }
-                return emit(Op::Smallest, type, token.at, std::move(args));
+                return emit(Op::Minimize, type, token.at, std::move(args));
             default: return arithmetic(expr, std::move(args));
         }
     }
@@ -554,7 +554,7 @@ class Compiler {
         const auto& n = node(ref);
         if (n.op == Op::Median || n.type.kind == Kind::Quotient)
             throw CompileError(ref.at, "估计表达式只能用于块参数，预测的除数须为正整数常量");
-        if (candidate && n.op != Op::Smallest && n.op != Op::Sparse && n.op != Op::Gcd &&
+        if (candidate && n.op != Op::Minimize && n.op != Op::Sparse && n.op != Op::Gcd &&
             n.op != Op::Zigzag && n.op != Op::Bitplane && n.op != Op::Byteplane && n.op != Op::Zstd) {
             const auto target = program.columns[*candidate].type;
             if (!scalar(n.type) || (n.type.kind == Kind::Timestamp && target.kind != Kind::Timestamp))
@@ -626,7 +626,7 @@ class PathWalker {
             case Op::History:
                 ++lookback;
                 break;
-            case Op::Smallest: {
+            case Op::Minimize: {
                 if (fixed_only && !choices.find(ref)) return false;
                 return walk(choices.require(ref), lookback);
             }

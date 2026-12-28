@@ -73,7 +73,7 @@ Operand peel(const ProgramIR& program, const detail::PathChoices& choices, Opera
     for (;;) {
         const auto& n = program.nodes[ref.node];
         switch (n.op) {
-            case Op::Smallest:
+            case Op::Minimize:
                 ref = choices.require(ref);
                 break;
             case Op::Gcd:
@@ -112,7 +112,7 @@ public:
             case Op::Parameter:
                 found = false;
                 break;
-            case Op::Smallest:
+            case Op::Minimize:
                 found = contains(choices.require(ref));
                 break;
             default:
@@ -193,7 +193,7 @@ class Evaluator {
                 auto arg = n.args.front();
                 auto selected = arg;
                 // 别名共享同一节点。已选分支也可以直接给出取商节点。
-                while (node(selected).op == Op::Smallest) selected = choices.require(selected);
+                while (node(selected).op == Op::Minimize) selected = choices.require(selected);
                 if (node(selected).op == Op::Divide)
                     return static_cast<Number>(quotient(selected, n.type.scale, history));
                 auto from = scale(arg);
@@ -227,7 +227,7 @@ class Evaluator {
                 const auto fraction = digits % 10;
                 return static_cast<Number>(digits / 10 + (fraction >= 5) - (fraction <= -5));
             }
-            case Op::Smallest:
+            case Op::Minimize:
                 return aligned<Number>(choices.require(ref), n.type.scale, history);
             default:
                 throw std::logic_error("数值计划含非行内操作");
@@ -293,7 +293,7 @@ NumericPlan::NumericPlan(const ProgramIR& program, const TargetIR& target, std::
         if (n.type.scale != scale)
             throw CandidateError(CandidateIssue::NotInvertible, ref.at, "当前行目标须保持列尺度");
         if (n.op == Op::Column) break;
-        if (n.op == Op::Smallest) {
+        if (n.op == Op::Minimize) {
             ref = choices_.require(ref);
             continue;
         }
@@ -365,7 +365,7 @@ void NumericPlan::share_predictions(SharedPredictions& cache, const BlockParamet
     for (auto& step : steps_) {
         auto root = step.prediction;
         std::size_t history = 0;
-        while (nodes[root.node].op == Op::History || nodes[root.node].op == Op::Smallest) {
+        while (nodes[root.node].op == Op::History || nodes[root.node].op == Op::Minimize) {
             if (nodes[root.node].op == Op::History) {
                 ++history;
                 root = nodes[root.node].args.front();
@@ -381,7 +381,7 @@ void NumericPlan::share_predictions(SharedPredictions& cache, const BlockParamet
             const auto& n = nodes[ref.node];
             if (n.op == Op::Parameter) {
                 bindings.push_back(parameter(ref, parameters));
-            } else if (n.op == Op::Smallest) {
+            } else if (n.op == Op::Minimize) {
                 const auto chosen = choices_.require(ref);
                 bindings.push_back(chosen.node);
                 self(self, chosen);

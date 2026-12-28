@@ -153,7 +153,7 @@ class Lowering {
                 args.push_back(column(n.column, history));
                 break;
             case Op::History: expression(n.args.front(), history + 1, exact); break;
-            case Op::Smallest: operand(plan.choices_.require(ref), exact); break;
+            case Op::Minimize: operand(plan.choices_.require(ref), exact); break;
             case Op::Negate:
                 constant(0);
                 expression(n.args.front(), history, exact);
@@ -180,7 +180,7 @@ class Lowering {
             case Op::Trunc: {
                 auto child = n.args.front();
                 auto chosen = child;
-                while (node(chosen).op == Op::Smallest) chosen = plan.choices_.require(chosen);
+                while (node(chosen).op == Op::Minimize) chosen = plan.choices_.require(chosen);
                 if (node(chosen).op == Op::Divide) quotient(node(chosen), history, n.type.scale);
                 else operand(child, exact || scale(child) > n.type.scale);
                 break;

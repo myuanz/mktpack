@@ -5,7 +5,6 @@
 #include <exception>
 #include <list>
 #include <numeric>
-#include <tuple>
 
 namespace mktpack::detail {
 namespace {
@@ -118,7 +117,7 @@ const Node* plan_target(Plan& plan, Compiled& program, const TargetIR& target, R
         visited[ref.node] = true;
         const auto& n = ir.nodes[ref.node];
         switch (n.op) {
-            case Op::Smallest: {
+            case Op::Minimize: {
                 const auto& list = route.branches(n);
                 auto& path = used.branches(n);
                 if (path.size() == list.size()) return &n;
@@ -176,7 +175,12 @@ struct Trial {
     Route route;
     Json description;
     Bytes payload;
-    size_t cost = 0;
+    size_t description_size = 0;
+
+    size_t cost() {
+        if (!description_size) description_size = description.dump().size();
+        return payload.size() + description_size;
+    }
 };
 
 struct Search {
@@ -226,11 +230,12 @@ struct Search {
         return layouts;
     }
 
-    U integer_stream(const Plan& plan, Json& d, bool sample, size_t& nonzero) const {
+    U integer_stream(const Plan& plan, bool sample, size_t& nonzero, uint64_t& divisor) const {
         const auto prefix = plan.prefix(values.size());
-        uint64_t divisor = plan.normalize ? description.value("factor", uint64_t(0)) : 1;
+        divisor = plan.normalize ? description.value("factor", uint64_t(0)) : 1;
         U stream;
-        stream.reserve(sample ? 1024 : values.size() - prefix);
+        const size_t width = std::clamp<size_t>(values.size() / 8, 64, 256);
+        stream.reserve(sample ? 4 * width : values.size() - prefix);
         auto append = [&](size_t begin, size_t end) {
             begin = std::max(prefix, begin);
             if (begin >= end) return;
@@ -240,90 +245,71 @@ struct Search {
             auto i = execute(mode, {&run, 1}, input, begin, end, false);
             for (; i < end; ++i)
                 stream[start + (i - begin)] = uint64_t(plan.numeric->encode(values[i], i, read, plan.parameters));
-            for (auto bits : std::span(stream).subspan(start)) {
+            for (auto& bits : std::span(stream).subspan(start)) {
                 const auto r = std::bit_cast<int64_t>(bits);
                 nonzero += r != 0;
-                if (divisor != 1) divisor = std::gcd(divisor, r < 0 ? 0 - uint64_t(r) : uint64_t(r));
+                if (divisor != 1 && r) {
+                    const auto magnitude = r < 0 ? 0 - bits : bits;
+                    if (magnitude != divisor) divisor = std::gcd(divisor, magnitude);
+                }
+                bits = zz(r);
             }
         };
         if (sample) {
             // 四段含块首尾，历史引用始终指向原列。
             for (size_t i = 0; i < 4; ++i) {
-                const auto begin = (values.size() - 256) * i / 3;
-                append(begin, begin + 256);
+                const auto begin = (values.size() - width) * i / 3;
+                append(begin, begin + width);
             }
         } else append(prefix, values.size());
         if (!divisor) divisor = 1;
-        d["factor"] = divisor;
-        for (auto& bits : stream) {
-            const auto value = std::bit_cast<int64_t>(bits);
-            bits = zz(divisor == 1 ? value : int64_t(__int128(value) / divisor));
-        }
+        // d 整除 r，故 floor(zz(r) / d) == zz(r / d)，负数的低位 1 也保留。
+        if (divisor != 1)
+            for (auto& bits : stream) bits /= divisor;
         return stream;
     }
 
-    enum class Pass { Constant, Compare, FilterSparse };
+    enum class Pass { Constant, Sample, Full };
 
-    std::optional<Trial> compress(Plan plan, Route route, std::optional<Layouts> layouts,
-                                  SearchBudget budget, Pass pass, bool sample) const {
+    Trial compress(Plan plan, Route route, std::optional<Layouts> layouts,
+                   SearchBudget budget, Pass pass) const {
+        const bool sample = pass == Pass::Sample;
+        size_t nonzero = 0;
+        uint64_t divisor = 1;
+        U stream;
+        if (pass != Pass::Constant) stream = integer_stream(plan, sample, nonzero, divisor);
+
+        Packed packed{};
+        if (!stream.empty()) {
+            const auto choices = layouts.value_or(Layouts::fixed(plan));
+            const bool sparse = choices.sparse != SIZE_MAX;
+            const bool dense = choices.bit != SIZE_MAX || choices.byte != SIZE_MAX;
+            // 公式已固定时，直接试压所有排列。多公式搜索才估价筛选稀疏流。
+            const bool estimate = budget != SearchBudget::Exhaustive &&
+                                  route.candidates.size() > options.candidates.size();
+            Packing packing;
+            if (dense && (!sparse || nonzero)) packing.add(stream, choices.bit, choices.byte);
+            if (sparse) packing.add_sparse(stream, nonzero, choices.sparse, estimate);
+            if (layouts) route.layouts[choices.slot] = packing.rank;
+            plan.sparse = packing.rank == choices.sparse;
+            packed = packing.finish(sample ? SearchBudget::Fast : budget);
+        }
         Json d;
         if (!sample) {
             d = description;
             d["layout"] = "integer";
             d["initial"] = Values(values.begin(), values.begin() + plan.prefix(values.size()));
+            d["factor"] = divisor;
+            if (plan.sparse) d["nonzero"] = nonzero;
             parameter_fields(plan, program.ir, d, true);
             if (schema_target && d.contains("parameters")) d.at("prediction").erase("multiplier");
-        }
-        size_t nonzero = 0;
-        U stream;
-        if (pass == Pass::Constant) d["factor"] = 1;
-        else stream = integer_stream(plan, d, sample, nonzero);
-
-        const auto choices = layouts.value_or(Layouts::fixed(plan));
-        const bool dense = choices.bit != SIZE_MAX || choices.byte != SIZE_MAX;
-        const bool filter = budget != SearchBudget::Exhaustive && (dense || pass == Pass::FilterSparse);
-        size_t index = SIZE_MAX;
-        Bytes payload;
-        Json packing;
-        if (stream.empty()) {
-            // 空流无需试压，沿用源码首项或已指定的排列。
-            if (plan.sparse) d["nonzero"] = 0;
-        } else {
-            if (choices.sparse != SIZE_MAX && (!filter || nonzero <= stream.size() / 32)) {
-                index = choices.sparse;
-                U pairs;
-                pairs.reserve(nonzero * 2);
-                size_t previous = 0;
-                for (size_t i = 0; i < stream.size(); ++i) if (stream[i]) {
-                    pairs.push_back(i + 1 - previous);
-                    pairs.push_back(stream[i]);
-                    previous = i + 1;
-                }
-                if (nonzero) std::tie(payload, packing) = pack(pairs);
-            }
-            if (dense && (index == SIZE_MAX || nonzero)) {
-                const int mode = choices.bit == SIZE_MAX ? 1 : choices.byte == SIZE_MAX ? 0 : -1;
-                auto [bytes, fields] = pack(stream, mode, choices.byte < choices.bit);
-                const auto rank = fields.at("mode") == 1 ? choices.byte : choices.bit;
-                if (index == SIZE_MAX || std::pair(bytes.size(), rank) < std::pair(payload.size(), index)) {
-                    index = rank;
-                    packing = std::move(fields);
-                    payload = std::move(bytes);
-                }
-            }
-            if (index == SIZE_MAX) return {};
-            if (index == choices.sparse) d["nonzero"] = nonzero;
-            if (layouts) route.layouts[choices.slot] = index;
-        }
-        if (!sample) {
+            if (!packed.payload.empty()) packed.describe(d);
             route.store(d);
-            if (!payload.empty()) d.update(packing);
         }
-        const auto cost = payload.size() + (sample ? 0 : d.dump().size());
-        return Trial{std::move(plan), std::move(route), std::move(d), std::move(payload), cost};
+        return Trial{std::move(plan), std::move(route), std::move(d), std::move(packed.payload)};
     }
 
-    std::optional<Trial> select(Route route, SearchBudget budget, Pass pass, bool sample = false,
+    std::optional<Trial> select(Route route, SearchBudget budget, Pass pass,
                                 std::optional<Layouts> layouts = {}) const {
         Plan plan;
         const bool probe = pass == Pass::Constant;
@@ -335,59 +321,51 @@ struct Search {
                 plan.parameters = plan.numeric->bind(values.size(), read, options.parameters);
                 plan.numeric->share_predictions(predictions, plan.parameters, values.size());
             }
-            return compress(std::move(plan), std::move(route), layouts, budget, pass, sample);
+            return compress(std::move(plan), std::move(route), layouts, budget, pass);
         }
         auto& indices = route.branches(*branch);
         if (auto shared = shared_layouts(*branch, indices.size())) {
             if (probe && shared->sparse == SIZE_MAX) return {};
             indices.push_back(probe ? shared->sparse : 0);
-            return select(std::move(route), budget, pass, sample, shared);
+            return select(std::move(route), budget, pass, shared);
         }
 
         const auto kind = branch->type.kind;
         const bool numeric = kind != ValueKind::Layout && kind != ValueKind::Bytes;
         if (probe && numeric && !plan.sparse) return {};
-        const bool screen = numeric && budget == SearchBudget::Balanced && !sample && !probe &&
-                            values.size() > 1024 && branch->args.size() > 1;
-        const bool filter = !numeric && pass == Pass::Compare && budget != SearchBudget::Exhaustive;
+        const bool screen = numeric && budget == SearchBudget::Balanced && pass == Pass::Full &&
+                            values.size() > 256 && branch->args.size() > 1;
+        const auto next = screen ? Pass::Sample : pass;
         std::optional<Trial> best;
-        auto cost = [kind](const Trial& trial) { return kind == ValueKind::Bytes ? trial.payload.size() : trial.cost; };
+        // 只有全块候选真正需要比较时，才序列化列描述计价。
+        auto cost = [&](Trial& trial) {
+            return next == Pass::Sample || kind == ValueKind::Bytes ? trial.payload.size() : trial.cost();
+        };
         std::exception_ptr failure;
-        Indices deferred;
         indices.push_back(0);
         for (size_t i = 0; i < branch->args.size(); ++i) {
             indices.back() = i;
             try {
-                auto trial = select(route, budget, filter ? Pass::FilterSparse : pass, sample || screen, layouts);
-                if (!trial) {
-                    deferred.push_back(i);
-                    continue;
-                }
+                auto trial = select(route, budget, next, layouts);
+                if (!trial) continue;
                 if (probe || (numeric && budget == SearchBudget::Fast)) return trial;
                 if (!best || cost(*trial) < cost(*best)) best = std::move(trial);
+                if (next == Pass::Sample && best->payload.empty()) break;
             } catch (const CandidateError&) {
                 failure = std::current_exception();
             }
         }
         if (!best) {
             if (probe) return {};
-            if (deferred.empty()) std::rethrow_exception(failure);
-            if (!filter) return {};
-            // 密度门槛只用于择优，没有其他可行布局时仍可写入稀疏流。
-            for (auto i : deferred) {
-                indices.back() = i;
-                auto trial = select(route, budget, pass, sample, layouts);
-                if (!best || cost(*trial) < cost(*best)) best = std::move(trial);
-            }
-            return best;
+            std::rethrow_exception(failure);
         }
         if (screen) {
             try {
-                return compress(std::move(best->plan), std::move(best->route), layouts, budget, pass, false);
+                return compress(std::move(best->plan), std::move(best->route), layouts, budget, Pass::Full);
             } catch (const CandidateError& error) {
                 if (error.issue != CandidateIssue::MathOverflow) throw;
                 indices.pop_back();
-                return select(route, SearchBudget::Exhaustive, pass, false, layouts);
+                return select(route, SearchBudget::Exhaustive, Pass::Full, layouts);
             }
         }
         return best;
@@ -398,7 +376,7 @@ struct Search {
         if (constant) {
             if (auto trial = select(route, budget, Pass::Constant)) return std::move(*trial);
         }
-        return std::move(*select(route, budget, Pass::Compare));
+        return std::move(*select(route, budget, Pass::Full));
     }
 };
 
@@ -408,7 +386,7 @@ struct Program {
     Indices order;
     Backend mode = backend();
 
-    Program(Json& header, const Encoding* encoding, const Columns* columns, std::vector<Bytes>* payload,
+    Program(Json& header, const Encoding* encoding, const ColumnViews* columns, std::vector<Bytes>* payload,
             const std::vector<std::string>* requested = nullptr) {
         auto& descriptions = header.at("columns");
         auto& source = header.at("program");
@@ -646,8 +624,8 @@ void restore_columns(const Program& program, const Indices& restore, const std::
 }
 }
 
-void encode_columns(Columns columns, Json schema, const Encoding& encoding, Json& header, std::vector<Bytes>& payload) {
-    prepare_columns(columns, schema, header, payload);
+void encode_columns(ColumnViews& columns, Columns& storage, Json schema, const Encoding& encoding, Json& header, std::vector<Bytes>& payload) {
+    prepare_columns(columns, storage, schema, header, payload, encoding.budget);
     header["program"] = Json::object();
     const Program program(header, &encoding, &columns, &payload);
 }

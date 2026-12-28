@@ -7,7 +7,7 @@ namespace {
 using Values = std::vector<int64_t>;
 using Wide = __int128;
 
-void encode_ratio(Values& values, const Values& volume, int volume_scale, Json& d, Bytes& payload) {
+void encode_ratio(Values& values, std::span<const int64_t> volume, int volume_scale, Json& d, Bytes& payload, SearchBudget budget) {
     const int scale = d.at("scale");
     const auto common = std::max(scale, volume_scale);
     check(volume_scale + 3 <= 18, "比例恢复精度超出18位");
@@ -24,20 +24,19 @@ void encode_ratio(Values& values, const Values& volume, int volume_scale, Json& 
     d["type"] = "real";
     d["scale"] = volume_scale + 3;
     if (!stream.empty()) {
-        auto [bytes, packing] = pack(stream);
+        auto best = pack(stream, -1, budget);
         for (auto& q : stream) q = zz(int64_t(q) - 500);
-        auto [centered, layout] = pack(stream);
-        if (centered.size() < bytes.size()) {
+        auto centered = pack(stream, -1, budget);
+        if (centered.payload.size() < best.payload.size()) {
             d["centered"] = true;
-            bytes = std::move(centered);
-            packing = std::move(layout);
+            best = std::move(centered);
         }
-        d.update(packing);
-        payload = std::move(bytes);
+        best.describe(d);
+        payload = std::move(best.payload);
     }
 }
 
-bool has_ohlc(const Columns& columns) {
+bool has_ohlc(const ColumnViews& columns) {
     return columns.contains("open") && columns.contains("close") &&
            columns.contains("high") && columns.contains("low");
 }
@@ -99,7 +98,7 @@ struct Predictions {
 };
 }
 
-void prepare_columns(Columns& columns, Json& schema, Json& header, std::vector<Bytes>& payload) {
+void prepare_columns(ColumnViews& columns, Columns& storage, Json& schema, Json& header, std::vector<Bytes>& payload, SearchBudget budget) {
     std::map<std::string, int> scales;
     for (const auto& [name, values] : columns) {
         auto& spec = schema.at(name);
@@ -108,11 +107,18 @@ void prepare_columns(Columns& columns, Json& schema, Json& header, std::vector<B
             scale = std::max(scale, spec.value("scale", 0));
         }
     }
+    // 右值可直接改写原列。只读输入仅为需要对齐或量化的列建立副本。
+    auto edit = [&](const std::string& name) -> Values& {
+        auto& view = columns.at(name);
+        auto& values = storage.try_emplace(name, view.begin(), view.end()).first->second;
+        view = values;
+        return values;
+    };
     auto align = [&](const std::string& name, int scale) {
         auto& spec = schema.at(name);
         int from = spec.value("scale", 0);
         if (scale != from)
-            for (auto& value : columns.at(name)) value = rescale(value, from, scale);
+            for (auto& value : edit(name)) value = rescale(value, from, scale);
         spec["scale"] = scale;
         if (scale && spec.at("type") == "integer") spec["type"] = "real";
     };
@@ -137,7 +143,7 @@ void prepare_columns(Columns& columns, Json& schema, Json& header, std::vector<B
             const auto& ref = schema.at(reference);
             check(ref.value("encoding", "") != "ratio_1000", "比例列需要无损参照列");
             d["reference"] = reference;
-            encode_ratio(values, columns.at(reference), ref.value("scale", 0), d, payload.back());
+            encode_ratio(edit(name), columns.at(reference), ref.value("scale", 0), d, payload.back(), budget);
             header["metadata"]["lossy_columns"][name] = {{"reference", reference}, {"ratio_step", 0.001}};
         }
         header["columns"].push_back(std::move(d));
@@ -171,7 +177,7 @@ std::string predictive_program(Json& descriptions) {
     return program;
 }
 
-Encoding schema_encoding(const Columns& columns, Json& descriptions, const std::vector<bool>& specified,
+Encoding schema_encoding(const ColumnViews& columns, Json& descriptions, const std::vector<bool>& specified,
                          std::vector<bool>& constants) {
     Encoding result;
     const Predictions predictions(descriptions);
@@ -188,7 +194,11 @@ Encoding schema_encoding(const Columns& columns, Json& descriptions, const std::
     std::map<std::string, uint64_t> factors;
     for (const auto& d : descriptions) if (d.contains("scale_group")) {
         auto& gcd = factors[d.at("scale_group").get<std::string>()];
+        if (gcd == 1) continue;
+        int64_t previous = 0;
         for (auto value : columns.at(d.at("name"))) {
+            if (value == previous) continue;
+            previous = value;
             gcd = std::gcd(gcd, value < 0 ? 0 - uint64_t(value) : uint64_t(value));
             if (gcd == 1) break;
         }
@@ -228,7 +238,7 @@ Encoding schema_encoding(const Columns& columns, Json& descriptions, const std::
         } else result.program += x + "{" + parameters + "return adaptive(" + x + "," + residual + ")}\n";
     }
     // 没有额外预测的目标只试一遍差分。
-    if (uses_delta) result.program += "d(x){b=zigzag(gcd(smallest[x-x',x])) return zstd(smallest[sparse(b),bitplane(b),byteplane(b)])}\n";
+    if (uses_delta) result.program += "d(x){b=zigzag(gcd(minimize!(x-x',x))) return zstd(minimize!(sparse(b),bitplane(b),byteplane(b)))}\n";
     return result;
 }
 }

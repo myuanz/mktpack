@@ -56,6 +56,7 @@ Character character(std::string_view text, Position at) {
 }
 
 class Parser {
+    static constexpr std::string_view minimize = "minimize!";
     std::string_view rest;
     Position position;
     Token current;
@@ -83,7 +84,9 @@ class Parser {
         auto first = character(rest, position);
         std::size_t n = first.bytes, width = 1;
         auto next = [&] { return character(rest.substr(n), {position.line, position.column + width}); };
-        if (identifier_start(first.value)) {
+        if (rest.starts_with(minimize)) {
+            n = width = minimize.size();
+        } else if (identifier_start(first.value)) {
             while (n < rest.size()) {
                 auto c = next();
                 if (!identifier_continue(c.value)) break;
@@ -129,7 +132,7 @@ class Parser {
         auto lead = static_cast<unsigned char>(s.front());
         // 词法扫描已经验证了非 ASCII 词元的起始字符。
         return (lead >= 0x80 || ascii_start(lead)) &&
-            s != "col" && s != "return" && s != "smallest";
+            s != "col" && s != "return" && s != minimize;
     }
 
     Token name() {
@@ -153,10 +156,10 @@ class Parser {
             return value;
         }
         if (current.text == "[") return {Kind::Vector, take(), arguments("]")};
-        if (current.text == "smallest") {
+        if (current.text == minimize) {
             auto token = take();
-            expect("[");
-            return {Kind::Smallest, std::move(token), arguments("]")};
+            expect("(");
+            return {Kind::Minimize, std::move(token), arguments(")")};
         }
         if (accept("@")) return {Kind::Parameter, name(), {}};
         if (!current.text.empty() && digit(current.text.front())) return {Kind::Integer, take(), {}};

@@ -182,7 +182,7 @@ void block_parameters_and_adaptive() {
     auto gcd = node(ir, zigzag).args.at(0);
     auto numeric = node(ir, gcd).args.at(0);
     const auto& numbers = node(ir, numeric);
-    expect(numbers.op == Op::Smallest && numbers.args.size() == 3, "数值候选保持顺序");
+    expect(numbers.op == Op::Minimize && numbers.args.size() == 3, "数值候选保持顺序");
     std::array selected{TargetSelection{0, {{layout.node, 0}, {numeric.node, 0}}}};
     auto paths = select_paths(ir, selected);
     dependencies(paths[0], {{0, 1}, {3, 0}, {4, 0}, {4, 1}});
@@ -216,10 +216,10 @@ void block_parameters_and_adaptive() {
     const auto estimation_path = select_paths(separate).front();
     dependencies(estimation_path, {});
     expect(estimation_path.parameters.size() == 1, "估计只留下参数槽");
-    auto local_override = program("x { return adaptive(x, x - y) } adaptive(x, residual) { return smallest[residual, residual] }",
+    auto local_override = program("x { return adaptive(x, x - y) } adaptive(x, residual) { return minimize!(residual, residual) }",
                                   {{"x", integer}, {"y", integer}});
     auto list = local_override.targets[0].result.node;
-    expect(local_override.nodes[list].op == Op::Smallest &&
+    expect(local_override.nodes[list].op == Op::Minimize &&
            local_override.nodes[list].args.at(0).node == local_override.nodes[list].args.at(1).node,
            "自定义策略覆盖库策略并保留重复候选");
     std::array override_choice{TargetSelection{0, {{list, 1}}}};
@@ -257,7 +257,7 @@ void vectors() {
 
 void candidate_cycles() {
     auto ir = program(R"(
-        shared = smallest[a, b]
+        shared = minimize!(a, b)
         a { return a - shared }
         b { return b - shared }
     )", {{"a", integer}, {"b", integer}});
@@ -316,7 +316,7 @@ void diagnostics() {
     reject("v=[a,b]", {{"a", integer}, {"b", real2}}, "向量元素的类型或尺度冲突");
     reject("p=find([a,b],[a])", {{"a", integer}, {"b", integer}}, "查找需要");
     reject("a { return get([a], 0, b) }", {{"a", integer}, {"b", real2}}, "默认值尺度高于");
-    reject("a { return smallest[a, sparse(zigzag(a))] }", {{"a", integer}}, "候选类型冲突");
+    reject("a { return minimize!(a, sparse(zigzag(a))) }", {{"a", integer}}, "候选类型冲突");
     reject("\n\na { return adaptive([a], 0) }", {{"a", integer}}, "算术需要标量数值", 3, 12);
     reject("a { return constant(a) }", {{"a", integer}}, "未知函数或策略");
     reject("a { return changes(a) }", {{"a", integer}}, "未知函数或策略");

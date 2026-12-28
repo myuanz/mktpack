@@ -48,10 +48,16 @@ Values residuals(const Bytes& bytes, const std::string& name = "x") {
     for (const auto& d : h.at("columns")) {
         if (d.at("name") == name) {
             const auto count = h.at("rows").get<size_t>() - d.at("initial").size();
-            const auto* stream = detail::unpack_stream(bytes, offset, d, count);
-            Values result;
-            for (size_t i = 0; i < count; ++i)
-                result.push_back(detail::checked(__int128(detail::unzz(stream[i])) * d.at("factor").get<uint64_t>()));
+            Values result(count);
+            const bool sparse = d.contains("nonzero");
+            const auto n = sparse ? 2 * d.at("nonzero").get<size_t>() : count;
+            if (!n) return result;
+            const auto* stream = detail::unpack_stream(bytes, offset, d, n);
+            const auto factor = d.at("factor").get<uint64_t>();
+            for (size_t i = 0, row = 0; i < n;) {
+                row += sparse ? stream[i++] : 1;
+                result.at(row - 1) = detail::checked(__int128(detail::unzz(stream[i++])) * factor);
+            }
             return result;
         }
         offset += d.at("size").get<size_t>();
@@ -64,9 +70,9 @@ void paths() {
     Encoding options{R"(
         second(x) {
             v = x - x'
-            r = smallest[v - v', @k - x, v, v]
+            r = minimize!(v - v', @k - x, v, v)
             z = zigzag(gcd(r))
-            return zstd(smallest[byteplane(z), bitplane(z)])
+            return zstd(minimize!(byteplane(z), bitplane(z)))
         }
         x { return second(x) }
     )"};
@@ -79,7 +85,7 @@ void paths() {
     expect(header.at("program").at("source") == options.program, "未保留正向源码");
     const auto& d = column(header);
     expect(d.at("initial") == Values{10, 14} && d.at("factor") == 2 && d.at("mode") == 1, "二阶初值、公因数、字节排列");
-    expect(d.at("raw_size") == 24 && d.at("bits") == 3 && !d.contains("parameters"), "残差数量、位宽与未选参数");
+    expect(d.at("raw_size") == 3 && d.at("bits") == 3 && !d.contains("parameters"), "残差数量、位宽与未选参数");
     expect(residuals(first) == Values{6, 4, 6} && decode(first).columns == t.columns, "二阶残差");
     options.columns["x"].candidates = {1};
     options.columns["x"].layouts = {1};
@@ -104,7 +110,7 @@ void paths() {
     auto adaptive = encode(t, options);
     expect(residuals(adaptive) == Values{4, 10, 14, 20}, "数值编号受物理排列干扰");
     const auto layout = column(info(adaptive));
-    expect(layout.at("mode") == detail::pack({4, 10, 14, 20}).second.at("mode") &&
+    expect(layout.at("mode") == detail::pack({4, 10, 14, 20}).mode &&
            layout.at("layouts").at(0) == layout.at("mode").get<int>() + 1, "共享整数流的两种物理排列应取短者");
     expect(decode(adaptive).columns == t.columns, "物理排列选择未写回");
 }
@@ -138,7 +144,7 @@ void program_bindings() {
     expect(decode(first).columns.at("x") == t.columns.at("x"), "失败的绑定不得影响前一数据块");
 
     auto prices = sample({3, 10, 25, 44});
-    Encoding choices{"x {return smallest[x,x-1,x-2,x-3,x-4,x-5,x-6,x-7,x-8,x-9,x-10]}"};
+    Encoding choices{"x {return minimize!(x,x-1,x-2,x-3,x-4,x-5,x-6,x-7,x-8,x-9,x-10)}"};
     for (size_t branch = 0; branch < 11; ++branch) {
         choices.columns["x"].candidates = {branch};
         const auto encoded = encode(prices, choices);
@@ -245,7 +251,7 @@ void estimates() {
     bytes = encode(t, nested);
     expect(column(info(bytes)).at("parameters") == Json{{"k#2", 3}} && decode(bytes).columns == t.columns,
            "同名参数依据所选路径编号，默认常量占位");
-    nested.program = "x { @k=median(round(x/smallest[@missing,1])) return x-@k }";
+    nested.program = "x { @k=median(round(x/minimize!(@missing,1))) return x-@k }";
     bytes = encode(t, nested);
     d = column(info(bytes));
     expect(d.at("parameters") == Json{{"k", 3}} && !d.contains("candidates") && decode(bytes).columns == t.columns,
@@ -265,26 +271,27 @@ void estimates() {
 
 void selection() {
     auto t = sample({5, 9, 1, 7});
-    Encoding e{"x { return smallest[x*x,x-@missing,x,x-x'] }"};
+    Encoding e{"x { return minimize!(x*x,x-@missing,x,x-x') }"};
     e.budget = SearchBudget::Fast;
     auto bytes = encode(t, e);
     expect(column(info(bytes)).at("candidates") == Json::array({2}) && decode(bytes).columns == t.columns,
            "fast 应采用首个可行分支");
-    e.program = "x { return smallest[x*x,x-@missing,x,x] }";
+    e.program = "x { return minimize!(x*x,x-@missing,x,x) }";
     for (auto budget : {SearchBudget::Fast, SearchBudget::Balanced, SearchBudget::Exhaustive}) {
         e.budget = budget;
         bytes = encode(t, e);
         expect(column(info(bytes)).at("candidates") == Json::array({2}) && decode(bytes).columns == t.columns,
                "跳过不可行候选，同价保留源码在前者");
     }
-    e.program = "x { z=zigzag(x) return zstd(smallest[byteplane(z),byteplane(z),bitplane(z)]) }";
+    e.program = "x { z=zigzag(x) return zstd(minimize!(byteplane(z),byteplane(z),bitplane(z))) }";
     e.budget = SearchBudget::Fast;
     bytes = encode(t, e);
-    const auto packed = detail::pack({10, 18, 2, 14}, -1, 1).second;
-    expect(column(info(bytes)).at("layouts") == Json::array({packed.at("mode") == 1 ? 0 : 2}) &&
+    auto bit = detail::pack({10, 18, 2, 14}, 0, SearchBudget::Fast);
+    auto byte = detail::pack({10, 18, 2, 14}, 1, SearchBudget::Fast);
+    expect(column(info(bytes)).at("layouts") == Json::array({byte.payload.size() <= bit.payload.size() ? 0 : 2}) &&
            decode(bytes).columns == t.columns, "物理排列按压缩体积选择，保留重复编号");
 
-    e = {"x { return smallest[x-@offset,x] }"};
+    e = {"x { return minimize!(x-@offset,x) }"};
     e.columns["x"].parameters["offset"] = 10000;
     for (auto& value : t.columns["x"]) value += 10000;
     auto fixed = [&](size_t index) {
@@ -300,7 +307,75 @@ void selection() {
     expect(column(info(encode(t, e))) == a, "fast 未取首个可行候选");
 }
 
+void packing_budgets() {
+    detail::U stream(4097);
+    for (size_t i = 0; i < stream.size(); ++i) stream[i] = (i % 57) * (i % 7);
+    for (int mode : {-1, 0, 1}) {
+        size_t previous = SIZE_MAX;
+        for (auto budget : {SearchBudget::Fast, SearchBudget::Balanced, SearchBudget::Exhaustive}) {
+            auto packed = detail::pack(stream, mode, budget);
+            const auto& bytes = packed.payload;
+            Json spec;
+            packed.describe(spec);
+            expect(bytes.size() <= previous, "同一整数流追加试压不应增大载荷");
+            expect(mode < 0 || spec.at("mode") == mode, "试压改变了指定的物理排列");
+            const auto* decoded = detail::unpack_stream(bytes, 0, spec, stream.size());
+            expect(std::equal(stream.begin(), stream.end(), decoded), "不同压缩预算未还原同一整数流");
+            previous = bytes.size();
+        }
+    }
+}
+
+void shared_layouts() {
+    Encoding e{"x { b=zigzag(x) return zstd(minimize!(byteplane(b),sparse(b),bitplane(b),sparse(b))) }"};
+    for (size_t step : {1, 3, 4, 37}) {
+        auto t = sample(Values(257));
+        auto& x = t.columns["x"];
+        for (size_t i = 0; i < x.size(); i += step)
+            x[i] = (i * 77 + i % 23) % (step == 1 ? 512 : 2) + 1;
+        auto fixed = [&](SearchBudget budget, size_t layout) {
+            auto choice = e;
+            choice.budget = budget;
+            choice.columns["x"].layouts = {layout};
+            return column(info(encode(t, choice)));
+        };
+        // 各档都以 1 级试压选择排列，再按预算精压胜者。
+        size_t winner = 0;
+        auto best = fixed(SearchBudget::Fast, 0);
+        for (size_t i = 1; i < 4; ++i) {
+            auto candidate = fixed(SearchBudget::Fast, i);
+            if (candidate.at("size") < best.at("size")) {
+                winner = i;
+                best = std::move(candidate);
+            }
+        }
+        for (auto budget : {SearchBudget::Fast, SearchBudget::Balanced, SearchBudget::Exhaustive}) {
+            e.budget = budget;
+            const auto bytes = encode(t, e);
+            expect(column(info(bytes)) == fixed(budget, winner), "共享排列应按预算试压并记录获胜分支");
+            expect(residuals(bytes) == x && decode(bytes).columns == t.columns, "共享排列残差和原值往返");
+        }
+        if (step == 3) {
+            Encoding search{"x { b=zigzag(minimize!(x,x)) return minimize!(byteplane(b),sparse(b),bitplane(b)) }"};
+            auto layout = [&] { return column(info(encode(t, search))).at("layouts").at(0).get<size_t>(); };
+            expect(layout() != 1, "多公式搜索按打包长度估价跳过稀疏流");
+            search.columns["x"].candidates = {0};
+            expect(winner == 1 && layout() == winner, "显式固定数值公式后应试压所有排列");
+            search.columns.clear();
+            search.budget = SearchBudget::Exhaustive;
+            expect(layout() == winner, "穷举预算应试压所有排列");
+        }
+    }
+}
+
 void long_blocks() {
+    for (size_t rows : {256, 257, 511, 512, 1025, 2047, 2048, 2049}) {
+        auto t = sample(Values(rows));
+        auto& x = t.columns["x"];
+        for (size_t i = 0; i < rows; ++i) x[i] = i * 7 + 1;
+        auto bytes = encode(t, {"x {return adaptive(x, x-x''-14)}"});
+        expect(decode(bytes).columns == t.columns, "分段样本跨过块首初值或段宽边界");
+    }
     constexpr size_t rows = 4096;
     auto t = sample(Values(rows));
     for (auto name : {"p", "q", "w"}) {
@@ -314,11 +389,11 @@ void long_blocks() {
     for (size_t i = 1; i < rows; ++i) {
         seed = seed * 1664525u + 1013904223u;
         x[i] = seed;
-        // 第二项在四段内总是精确，第一项仅在后三段的首行失配。
-        p[i - 1] = i % 1280 < 256 ? x[i] : 0;
+        // p 在四段内精确，段外留 1 至 8 的稠密残差。q 只在后三段的首行失配。
+        p[i - 1] = x[i] - (i % 1280 < 256 ? 0 : 1 + (seed >> 29));
         q[i - 1] = i % 1280 ? x[i] : 0;
     }
-    Encoding e{"x { return smallest[x-q',x-p',x] }"};
+    Encoding e{"x { return minimize!(x-q',x-p',x) }"};
     auto verify = [&](size_t index) {
         const auto bytes = encode(t, e);
         expect(column(info(bytes)).at("candidates") == Json::array({index}), "长块候选错误");
@@ -330,9 +405,14 @@ void long_blocks() {
     e.budget = SearchBudget::Fast;
     verify(0);
     e = {"x { return adaptive(x,x-p'-(w*w*w)/3) }"};
-    verify(0);
-    expect(!column(info(encode(t, e))).contains("nonzero"), "样本残差全零时，全块须重新决定物理排列");
-    e.program = "x { return smallest[x,x-p'-(w*w*w)/3,x-q'] }";
+    const auto full = encode(t, e);
+    const auto desc = column(info(full));
+    expect(desc.at("candidates") == Json::array({0}) && !desc.contains("nonzero") &&
+           decode(full).columns == t.columns, "全零样本选中预测后，全块须重新决定物理排列");
+    const auto residual = residuals(full);
+    for (size_t i = 1; i < rows; ++i)
+        expect(residual[i - 1] == x[i] - p[i - 1], "样本残差全零时，全块须重新计算残差");
+    e.program = "x { return minimize!(x,x-p'-(w*w*w)/3,x-q') }";
     verify(1);
     t.columns["w"][512] = INT64_MAX;
     verify(2);
@@ -346,8 +426,8 @@ void long_blocks() {
         t.columns["w"][i] = 7 * q[i] + 1;
     }
     e = {R"(
-        predicted = @k * smallest[p,q] + 1
-        x { return smallest[x-x''-predicted, x] }
+        predicted = @k * minimize!(p,q) + 1
+        x { return minimize!(x-x''-predicted, x) }
         y { return y-predicted }
         w { return w-predicted }
     )"};
@@ -367,24 +447,24 @@ void sparse_layouts() {
     auto t = sample(Values(2049));
     auto& x = t.columns["x"];
     for (size_t i = 0; i < x.size(); ++i) x[i] = 1000003 * (i / 32); // 差分 2048 项中恰好 64 项非零
-    Encoding e{"x { return smallest[zstd(sparse(zigzag(x-x'))),zstd(bitplane(zigzag(x)))] }"};
+    Encoding e{"x { return minimize!(zstd(sparse(zigzag(x-x'))),zstd(bitplane(zigzag(x)))) }"};
     auto verify = [&](SearchBudget budget, size_t layout) {
         e.budget = budget;
         auto bytes = encode(t, e);
         expect(column(info(bytes)).at("layouts") == Json::array({layout}) && decode(bytes).columns == t.columns,
-               "稀疏试压阈值或往返错误");
+               "物理排列选择或往返错误");
     };
     verify(SearchBudget::Fast, 0);
     verify(SearchBudget::Balanced, 0);
     x.front() = 7;
-    verify(SearchBudget::Fast, 1);
-    verify(SearchBudget::Balanced, 1);
+    verify(SearchBudget::Fast, 0);
+    verify(SearchBudget::Balanced, 0);
     verify(SearchBudget::Exhaustive, 0);
 
     // 稀疏分支有更短的载荷，但密集分支连同描述更短。
     t = sample(Values(33, 10000));
     t.columns["x"].back() = 10001;
-    e.program = "x { return smallest[zstd(sparse(zigzag(x-x'))),zstd(bitplane(zigzag(x-10000)))] }";
+    e.program = "x { return minimize!(zstd(sparse(zigzag(x-x'))),zstd(bitplane(zigzag(x-10000)))) }";
     auto forced = [&](size_t index) {
         auto choice = e;
         choice.columns["x"].layouts = {index};
@@ -397,12 +477,12 @@ void sparse_layouts() {
     verify(SearchBudget::Fast, 1);
     verify(SearchBudget::Balanced, 1);
     verify(SearchBudget::Exhaustive, 1);
-    e.program = "x { return smallest[byteplane(zigzag(x-@missing)),sparse(zigzag(x-x'))] }";
+    e.program = "x { return minimize!(byteplane(zigzag(x-@missing)),sparse(zigzag(x-x'))) }";
     t = sample({1, 2, 3});
     verify(SearchBudget::Fast, 1);
     verify(SearchBudget::Balanced, 1);
     verify(SearchBudget::Exhaustive, 1);
-    e.program = "x { return smallest[sparse(zigzag(x-x')),sparse(zigzag(x-x'))] }";
+    e.program = "x { return minimize!(sparse(zigzag(x-x')),sparse(zigzag(x-x'))) }";
     t = sample({3, 3});
     verify(SearchBudget::Exhaustive, 0);
 
@@ -417,7 +497,7 @@ void sparse_layouts() {
                "唯一稀疏排列不受密度和预算影响");
     }
     t = sample({2, 4});
-    e.program = "x { b=zigzag(x-x'') return smallest[byteplane(b),sparse(b)] }";
+    e.program = "x { b=zigzag(x-x'') return minimize!(byteplane(b),sparse(b)) }";
     verify(SearchBudget::Balanced, 0);
 }
 
@@ -427,7 +507,7 @@ void sparse_residuals() {
     const auto d = column(info(direct));
     expect(d.at("initial").empty() && d.at("nonzero") == 2 && d.at("factor") == (uint64_t(1) << 63) &&
            decode(direct).columns == t.columns, "首尾残差非零和宽公因数");
-    const auto packed = detail::pack({1, 1, 3, 1}).first;
+    const auto packed = detail::pack({1, 1, 3, 1}).payload;
     expect(d.at("size") == packed.size() && std::equal(packed.rbegin(), packed.rend(), direct.rbegin()),
            "首项行距为一，公因数只作用于残差");
 
@@ -442,12 +522,12 @@ void sparse_residuals() {
     auto& x = t.columns["x"];
     auto& p = t.columns["p"];
     for (size_t i = 0; i < x.size(); ++i) p.push_back(x[i] = i * 11);
-    Encoding e{"x { b=zigzag(x-p) return zstd(smallest[byteplane(b),sparse(b),bitplane(b),sparse(b)]) }"};
+    Encoding e{"x { b=zigzag(x-p) return zstd(minimize!(byteplane(b),sparse(b),bitplane(b),sparse(b))) }"};
     auto check_prediction = [&](size_t count) {
         const auto bytes = encode(t, e);
         const auto desc = column(info(bytes));
         expect(desc.at("layouts") == Json::array({1}) && desc.at("nonzero") == count &&
-               (desc.at("size") == 0) == (count == 0), "密度应按预测残差筛选，同价保留源码首项");
+               (desc.at("size") == 0) == (count == 0), "按预测残差选择排列，同价保留源码首项");
         expect(decode(bytes, {"x"}).columns == Columns{{"x", x}}, "稀疏预测依赖恢复");
     };
     check_prediction(0);
@@ -476,8 +556,8 @@ void sparse_constants() {
     Encoding e{R"(
         x {
             @k=median(round(x/@absent))
-            b=zigzag(gcd(smallest[x-p*@k,x-p,x-x',x-x']))
-            return zstd(smallest[byteplane(b),sparse(b),sparse(b)])
+            b=zigzag(gcd(minimize!(x-p*@k,x-p,x-x',x-x')))
+            return zstd(minimize!(byteplane(b),sparse(b),sparse(b)))
         }
     )"};
     for (auto budget : {SearchBudget::Fast, SearchBudget::Balanced, SearchBudget::Exhaustive}) {
@@ -509,7 +589,7 @@ void sparse_constants() {
     expect(d.at("layouts") == Json::array({0}) && d.at("candidates") == Json::array({3}) &&
            !d.contains("nonzero") && d.at("mode") == 1 && decode(bytes).columns == t.columns,
            "常量显式指定字节排列");
-    e.program = "x { @k=median(round(x/smallest[@absent,3])) return adaptive(x,x-@k) }";
+    e.program = "x { @k=median(round(x/minimize!(@absent,3))) return adaptive(x,x-@k) }";
     fixed.candidates = {0, 1};
     fixed.layouts = {0};
     bytes = encode(t, e);
@@ -529,7 +609,9 @@ void mixed_scales() {
     t.schema["x"]["scale_group"] = "prices";
     t.columns["y"] = {320, -690};
     t.schema["y"] = {{"type", "decimal"}, {"scale", 2}, {"scale_group", "prices"}};
-    const auto output = decode(encode(t));
+    const auto bytes = encode(t);
+    expect(bytes == encode(Table(t)), "只读输入和可改写输入的对齐结果不同");
+    const auto output = decode(bytes);
     for (auto name : {"open", "close", "high", "low", "x", "y"}) {
         const auto scale = t.schema.at(name).contains("scale_group") ? 2 : 1;
         expect(output.schema.at(name).at("type") == "real" && output.schema.at(name).at("scale") == scale,
@@ -574,6 +656,8 @@ void schema_cases() {
     t.columns["y"] = {10, 10, 10, 10, 10};
     t.schema["y"] = {{"type", "real"}, {"scale", 6}};
     auto bytes = encode(t, {"y { return y - x }"});
+    expect(t.columns.at("x")[1] == 3334000 && bytes == encode(Table(t), {"y { return y - x }"}),
+           "只读输入被量化或与可改写输入不一致");
     expect(residuals(bytes, "y") == Values{10, -332990, -323, -990, -999990}, "预测须使用实际量化值");
     const auto restored = decode(bytes);
     expect(restored.columns.at("x") == Values{0, 333000, 333, 1000, 1000000} &&
@@ -681,7 +765,7 @@ void projection() {
         prices = [p1, p2]
         sizes = [q1, q2]
         mid = trunc((p1+p2)/2, 0)
-        a { return smallest[a - z, a - x - mid] }
+        a { return minimize!(a - z, a - x - mid) }
         x { return x - q1 - mid }
         q1 {
             @k = median(round(z/1))
@@ -689,7 +773,7 @@ void projection() {
         }
         q2 { return sparse(zigzag(q2 - get(sizes', find_nonzero(prices', p2), 0))) }
         p1 { return p1 - p2 }
-        z { return smallest[z, z-a] }
+        z { return minimize!(z, z-a) }
     )"};
     options.columns["a"].candidates = {1};
     options.columns["z"].candidates = {0};
@@ -773,9 +857,9 @@ void invalid_block() {
     auto sparse = info(encode(t, {"x { return sparse(zigzag(x-x')) }"}));
     auto& desc = sparse["columns"][1];
     for (auto pairs : {detail::U{0, 2}, detail::U{3, 2}, detail::U{2, 0}}) {
-        auto [frame, packing] = detail::pack(pairs);
-        desc.update(packing);
-        reject([&] { decode(plain_header(sparse, frame)); });
+        auto packed = detail::pack(pairs);
+        packed.describe(desc);
+        reject([&] { decode(plain_header(sparse, packed.payload)); });
     }
     desc["nonzero"] = 3;
     desc["size"] = 0;
@@ -799,9 +883,23 @@ struct Legacy {
         for (size_t i = 0; i < stream.size(); ++i)
             packed.push_back(ratio || (transform == "changes" && i % 2 == 0) ? stream[i] : detail::zz(stream[i]));
         if (packed.empty()) d["size"] = 0;
+        else if (mode == 1) {
+            Bytes planes(packed.size() * 8);
+            uint64_t bits = 0;
+            for (size_t i = 0; i < packed.size(); ++i) {
+                bits |= packed[i];
+                for (int j = 0; j < 8; ++j) planes[j * packed.size() + i] = packed[i] >> (8 * j);
+            }
+            Bytes frame(ZSTD_compressBound(planes.size()));
+            frame.resize(ZSTD_compress(frame.data(), frame.size(), planes.data(), planes.size(), 9));
+            d.update({{"size", frame.size()}, {"raw_size", planes.size()}, {"mode", 1},
+                      {"bits", std::max(1, int(std::bit_width(bits)))}});
+            payload.insert(payload.end(), frame.begin(), frame.end());
+        }
         else {
-            auto [frame, layout] = detail::pack(packed, mode);
-            d.update(layout);
+            auto compressed = detail::pack(packed, mode);
+            compressed.describe(d);
+            const auto& frame = compressed.payload;
             payload.insert(payload.end(), frame.begin(), frame.end());
         }
         header["columns"].push_back(std::move(d));
@@ -951,6 +1049,8 @@ int main(int argc, char**) {
     boundaries();
     estimates();
     selection();
+    packing_budgets();
+    shared_layouts();
     long_blocks();
     sparse_layouts();
     sparse_residuals();

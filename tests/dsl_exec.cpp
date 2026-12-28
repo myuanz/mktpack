@@ -195,7 +195,7 @@ void vectors_and_parameters() {
 
 void shared_predictions() {
     auto ir = program(R"(
-        mid = smallest[p,p'] * @k + 1
+        mid = minimize!(p,p') * @k + 1
         x { return x - mid }
         y { return mid - y }
         lag { return lag - mid' }
@@ -208,7 +208,7 @@ void shared_predictions() {
     )", {{"x", integer}, {"y", integer}, {"lag", integer}, {"scaled", real2},
          {"a", integer}, {"b", integer}, {"p", integer}});
     const auto choice = std::find_if(ir.nodes.begin(), ir.nodes.end(),
-                                     [](const Node& n) { return n.op == Op::Smallest; }) - ir.nodes.begin();
+                                     [](const Node& n) { return n.op == Op::Minimize; }) - ir.nodes.begin();
     const std::array current{Choice{NodeId(choice), 0}}, previous{Choice{NodeId(choice), 1}};
     int reads = 0;
     const ColumnReader read = [&](ColumnId col, std::size_t row) {
@@ -249,7 +249,7 @@ void shared_predictions() {
 void selections_and_diagnostics() {
     auto ir = program(R"(
         x { return adaptive(x, x - (p*p*p)/3) }
-        y { return smallest[y, y'] }
+        y { return minimize!(y, y') }
     )", {{"x", integer}, {"p", integer}, {"y", integer}});
     auto zstd = ir.targets[0].result.node;
     auto arrangement = ir.nodes[zstd].args[0].node;
@@ -282,26 +282,26 @@ void selections_and_diagnostics() {
     }
 
     auto choose = program(R"(
-        h = smallest[3/2, p]
+        h = minimize!(3/2, p)
         x { return x - trunc(h,2) }
     )", {{"x", real2}, {"p", real3}});
     const auto trunc = choose.nodes[choose.targets[0].result.node].args[1].node;
     const auto h = choose.nodes[trunc].args[0].node;
     const std::array first{Choice{h, 0}};
     round_trip(NumericPlan(choose, 0, first), {{0}, {}}, {-150});
-    auto align_branch = program("x { return x - smallest[1,p] }", {{"x", real2}, {"p", real2}});
+    auto align_branch = program("x { return x - minimize!(1,p) }", {{"x", real2}, {"p", real2}});
     const auto branch = align_branch.nodes[align_branch.targets[0].result.node].args[1].node;
     const std::array smaller_scale{Choice{branch, 0}};
     round_trip(NumericPlan(align_branch, 0, smaller_scale), {{0}, {}}, {-100});
 
-    auto shared = program("t=smallest[x*x,x] x { return t }", {{"x", integer}});
+    auto shared = program("t=minimize!(x*x,x) x { return t }", {{"x", integer}});
     const auto target = shared.targets[0].result.node;
     std::array alternative{Choice{target, 0}};
     try {
         NumericPlan(shared, 0, alternative);
         throw std::runtime_error("选中的自乘候选不可逆");
     } catch (const CandidateError& error) {
-        expect(error.issue == CandidateIssue::NotInvertible && error.at.column == 13, "自乘操作的位置");
+        expect(error.issue == CandidateIssue::NotInvertible && error.at.column == 14, "自乘操作的位置");
     }
     alternative[0].index = 1;
     round_trip(NumericPlan(shared, 0, alternative), {{low, high}}, {low, high});

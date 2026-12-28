@@ -88,25 +88,25 @@ bq1 {
 
 ```text
 adaptive(x, residual) {
-    a = smallest[residual, x - x', x]
+    a = minimize!(residual, x - x', x)
     b = zigzag(gcd(a))
-    c = smallest[sparse(b), bitplane(b), byteplane(b)]
+    c = minimize!(sparse(b), bitplane(b), byteplane(b))
     return zstd(c)
 }
 
 occasional(x) {
     d = zigzag(gcd(x - x'))
-    return smallest[sparse(d), bitplane(d), byteplane(d)]
+    return minimize!(sparse(d), bitplane(d), byteplane(d))
 }
 
 highest_price { return occasional(highest_price) }
 ```
 
-`adaptive` 是随版本提供的库策略，含义如上，可用同名定义覆盖。函数和策略调用使用圆括号，向量和 `smallest` 的有序候选列表使用方括号。
+`adaptive` 是随版本提供的库策略，含义如上，可用同名定义覆盖。函数和策略调用使用圆括号，向量使用方括号。`minimize!(...)` 标记编码决策，写入时按预算选择候选，解码时直接使用记录的分支。
 
 ### 书写规则与验收
 
-- 源码使用 UTF-8。标识符首字符取 Unicode 17.0 的 `XID_Start` 或下划线，其余字符取 `XID_Continue`，排除 U+200C 和 U+200D。名字保留原始拼写，和数据列名逐字节匹配。`col`、`return`、`smallest` 为保留字
+- 源码使用 UTF-8。标识符首字符取 Unicode 17.0 的 `XID_Start` 或下划线，其余字符取 `XID_Continue`，排除 U+200C 和 U+200D。名字保留原始拼写，和数据列名逐字节匹配。`col`、`return`、`minimize!` 为保留字。`minimize` 本身可作标识符
 - `//` 开始单行注释，到行末或文件末结束。单个 `/` 表示除法。错误的列号按 Unicode 码点计数，从 1 开始
 - 数值字面量为十进制整数。空白分隔词，换行与空格等价。向量与候选列表至少有一项，项之间用逗号分隔
 - 优先级从高到低为后缀撇号、一元负号、乘除、加减。同级二元运算左结合，圆括号改变分组
@@ -166,15 +166,17 @@ highest_price { return occasional(highest_price) }
 
 显式指定的参数优先。按需估计的 `median(round(a / b))` 取历史完整、分子分母都为正的行，按实际尺度计算并四舍五入，取前 1024 个可表示的正整数的中位数。偶数取上中位数，无样本取 1。读取使用文件记录的值。
 
-`smallest` 以存储体积为目标，区分数值候选和物理排列。同一整数流的排列共享一次残差计算，比较压缩载荷。全块比较数值候选或完整布局时计入列描述开销。同价取在前者，重复候选保留源码编号。
+`minimize!` 以存储体积为目标，区分数值候选和物理排列。同一整数流的排列共享一次残差计算，比较压缩载荷。全块比较数值候选或完整布局时计入列描述开销。同价取在前者，重复候选保留源码编号。
 
-| 写入预算 | 数值候选 | `sparse` |
+| 写入预算 | 数值候选 | 物理排列 |
 |---|---|---|
-| `fast` | 首个可行候选 | 非零项不超过残差项数的 1/32 时试压 |
-| `balanced`（默认） | 超过 1024 行的多候选流分四段均匀取连续样本，共用 1024 行预算，胜者再压全块 | 同上 |
-| `exhaustive` | 全部可行候选完整试压 | 全部试压 |
+| `fast` | 首个可行候选 | 试压后直接写入 |
+| `balanced`（默认） | 超过 256 行的多候选流均匀抽取四段，每段 64 至 256 行，胜者再压全块 | 全块只精压试压胜者 |
+| `exhaustive` | 所有可行候选完整试压 | 所有排列试压，只精压胜者 |
 
-样本和全块各按实际参与试压的残差计算密度。固定或唯一可行的排列不受密度限制。
+固定数值公式时，`minimize!(sparse(b), bitplane(b), byteplane(b))` 直接比较各排列的 Zstd 1 级帧长。`fast` 和 `balanced` 同时搜索数值公式和排列时，先用非零项数和位宽估价，稀疏流有希望更短才试压。显式指定 `sparse` 时直接使用。
+
+样本只决定数值候选。全块重新选择排列，全零残差可直接选零载荷的 `sparse`。精压仅用于排列后至少 256 字节的输入，追加一次 Zstd `btopt`，保留较短的帧。
 
 **验收**　样本引用原列的真实前值。样本外溢出时在全块重选。覆盖开头长时间无交易、重复候选、首个残差非零、全零预测和不同残差密度。三档解码值一致。
 

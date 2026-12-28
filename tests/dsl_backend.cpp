@@ -212,6 +212,35 @@ void predicted_delta() {
     }
 }
 
+void integer_planes() {
+    uint64_t seed = 42;
+    for (int bits = 1; bits <= 64; ++bits) {
+        const auto mask = UINT64_MAX >> (64 - bits);
+        for (size_t rows : {7, 31, 32, 33, 64, 95}) {
+            detail::U values(rows);
+            for (auto& value : values) {
+                seed = seed * 6364136223846793005ULL + 1;
+                value = (seed >> (64 - bits)) & mask;
+            }
+            values.front() = mask;
+            for (int mode : {0, 1}) {
+                select_backend("auto");
+                const auto packed = detail::pack(values, mode);
+                select_backend("interpreter");
+                expect(detail::pack(values, mode).payload == packed.payload, "标量与 SIMD 排列的编码字节不一致");
+                Json descriptor;
+                packed.describe(descriptor);
+                if (mode == 1) expect(descriptor.at("raw_size") == rows * ((bits + 7) / 8), "字节平面数量错误");
+                for (auto backend : {"interpreter", "auto"}) {
+                    select_backend(backend);
+                    const auto* data = detail::unpack_stream(packed.payload, 0, descriptor, rows);
+                    expect(std::equal(values.begin(), values.end(), data), "整数排列还原错误");
+                }
+            }
+        }
+    }
+}
+
 void legacy() {
     Json header{{"version", 1}, {"rows", 7}, {"codec", "predictive"}, {"metadata", Json::object()}};
     std::vector<detail::Bytes> streams;
@@ -220,9 +249,9 @@ void legacy() {
         Json d{{"name", name}, {"type", "integer"}, {"scale", 0}, {"first", base ? 10 : 77},
                {"factor", base ? INT64_MIN : (int64_t(1) << 42) + 3}, {"transform", base ? "direct" : "reference"}};
         if (!base) d["prediction"] = {{"column", "base"}};
-        auto [payload, packing] = detail::pack({5, 0, 2, 2, 0, 0, 2});
-        streams.emplace_back(std::move(payload));
-        d.update(packing);
+        auto packed = detail::pack({5, 0, 2, 2, 0, 0, 2}, 0);
+        packed.describe(d);
+        streams.emplace_back(std::move(packed.payload));
         header["columns"].push_back(std::move(d));
     }
     const auto bytes = detail::assemble(header, streams);
@@ -258,6 +287,7 @@ int main() {
     arithmetic();
     shared_mid();
     predicted_delta();
+    integer_planes();
     legacy();
     const auto mode = select_backend("auto");
     std::cout << "后端 " << (mode == Backend::Avx2 ? "AVX2" : mode == Backend::Jit ? "JIT" : "解释器") << '\n';

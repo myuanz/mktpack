@@ -25,7 +25,7 @@ struct Token {
 
 struct Expr {
     enum class Kind {
-        Integer, Name, Parameter, Call, Vector, Smallest,
+        Integer, Name, Parameter, Call, Vector, Minimize,
         History, Negate, Multiply, Divide, Add, Subtract
     };
     Kind kind;

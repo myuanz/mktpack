@@ -10,19 +10,32 @@
 #include <numeric>
 #include <set>
 #include <utility>
+#ifdef MKTPACK_X86_JIT
+#include <immintrin.h>
+#endif
 namespace mktpack {
 namespace detail {
 void check(bool b,const char* m) { if(!b) throw std::runtime_error(m); }
 int64_t checked(__int128 v) { check(v>=INT64_MIN&&v<=INT64_MAX,"整数溢出"); return static_cast<int64_t>(v); }
-uint64_t zz(int64_t x) { return (uint64_t(x)<<1)^(x<0?UINT64_MAX:0); }
 int64_t unzz(uint64_t x) { return std::bit_cast<int64_t>((x>>1)^(uint64_t(0)-(x&1))); }
 std::string decimal_as_real(const std::string& type) { return type=="decimal"?"real":type; }
-Bytes compress(const auto& input,int level) {
-    struct FreeContext {void operator()(ZSTD_CCtx* context) const {ZSTD_freeCCtx(context);}};
-    thread_local std::unique_ptr<ZSTD_CCtx,FreeContext> context(ZSTD_createCCtx());
-    check(bool(context),"无法创建压缩上下文");
+template<int Level,bool Optimal=false>
+Bytes compress(const auto& input) {
+    thread_local auto context=[] {
+        std::unique_ptr<ZSTD_CCtx,decltype(&ZSTD_freeCCtx)> ctx(ZSTD_createCCtx(),ZSTD_freeCCtx);
+        check(bool(ctx),"无法创建压缩上下文");
+        auto set=[&](ZSTD_cParameter key,int value) {
+            check(!ZSTD_isError(ZSTD_CCtx_setParameter(ctx.get(),key,value)),"压缩参数错误");
+        };
+        set(ZSTD_c_compressionLevel,Level);
+        if constexpr (Optimal) {
+            set(ZSTD_c_strategy,ZSTD_btopt);
+            set(ZSTD_c_targetLength,16);
+        }
+        return ctx;
+    }();
     Bytes output(ZSTD_compressBound(input.size()));
-    const auto size=ZSTD_compressCCtx(context.get(),output.data(),output.size(),input.data(),input.size(),level);
+    const auto size=ZSTD_compress2(context.get(),output.data(),output.size(),input.data(),input.size());
     check(!ZSTD_isError(size),"压缩失败");
     output.resize(size);
     return output;
@@ -47,40 +60,162 @@ uint64_t load_le(const uint8_t* data,size_t count) {
     return value;
 }
 
-std::pair<Bytes,Json> pack(const U& values,int mode,int preferred) {
+#ifdef MKTPACK_X86_JIT
+// 一条 movemask 收集 32 行的同一位，从本字节的最高有效位开始。
+__attribute__((target("avx2")))
+static size_t pack_bits_avx2(const uint8_t* bytes,uint8_t* bits,size_t rows,int width) {
+    const size_t plane=(rows+7)/8;
+    size_t i=0;
+    for (;i+32<=rows;i+=32) {
+        auto v=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(bytes+i));
+        v=_mm256_slli_epi16(v,8-width);
+        for (int k=width;k-- > 0;) {
+            const auto mask=_mm256_movemask_epi8(v);
+            std::memcpy(bits+k*plane+i/8,&mask,sizeof(mask));
+            v=_mm256_add_epi8(v,v);
+        }
+    }
+    return i;
+}
+#endif
+
+void Packing::add(const U& values,size_t bit_rank,size_t byte_rank) {
     uint64_t maximum=0;
     for (auto value:values) maximum|=value;
     const int bits=std::max(1,int(std::bit_width(maximum)));
     const size_t plane=(values.size()+7)/8;
-    Bytes bit(mode==1?0:plane*bits),byte(values.size()*8);
+    Bytes bit(bit_rank==SIZE_MAX?0:plane*bits),byte(values.size()*((bits+7)/8));
+#ifdef MKTPACK_X86_JIT
+    const bool wide=bit_rank!=SIZE_MAX && values.size()>=32 && dsl::backend()==dsl::Backend::Avx2;
+#endif
     for (int j=0;j<(bits+7)/8;++j) {
         auto base=size_t(j)*values.size();
         for (size_t i=0;i<values.size();++i) byte[base+i]=values[i]>>(8*j);
-        if (mode==1) continue;
-        for (size_t i=0;i<values.size();i+=8) {
+        if (bit_rank==SIZE_MAX) continue;
+        const int width=std::min(8,bits-j*8);
+        size_t i=0;
+#ifdef MKTPACK_X86_JIT
+        if (wide) i=pack_bits_avx2(byte.data()+base,bit.data()+j*8*plane,values.size(),width);
+#endif
+        for (;i<values.size();i+=8) {
             auto transposed=transpose8(load_le(byte.data()+base+i,std::min<size_t>(8,values.size()-i)));
-            for (int k=0;k<std::min(8,bits-j*8);++k) bit[(8*j+k)*plane+i/8]=transposed>>(8*k);
+            for (int k=0;k<width;++k) bit[(8*j+k)*plane+i/8]=transposed>>(8*k);
         }
     }
-    auto bit_frame=mode==1?Bytes{}:compress(bit,9);
-    auto byte_frame=mode==0?Bytes{}:compress(byte,9);
-    const bool use_bit=mode==0 || (mode<0 && (bit_frame.size()<byte_frame.size() ||
-                         (bit_frame.size()==byte_frame.size() && preferred==0)));
-    Bytes result=use_bit?std::move(bit_frame):std::move(byte_frame);
-    return {result,{{"mode",use_bit?0:1},{"bits",bits},
-                    {"raw_size",use_bit?bit.size():byte.size()},{"size",result.size()}}};
+    auto consider=[&](Bytes& data,int mode,size_t index) {
+        if (index==SIZE_MAX) return;
+        auto frame=compress<1>(data);
+        if (rank!=SIZE_MAX && std::pair(frame.size(),index)>=std::pair(best.payload.size(),rank)) return;
+        rank=index;
+        best={std::move(frame),mode,bits,data.size()};
+        raw=std::move(data);
+    };
+    consider(bit,0,bit_rank);
+    consider(byte,1,byte_rank);
+}
+
+void Packing::add_sparse(const U& values,size_t nonzero,size_t index,bool estimate) {
+    if (!nonzero) {
+        rank=index;
+        return;
+    }
+    // 搜索数值公式时，按残差位宽估算行距和值的打包长度。
+    if (estimate && rank!=SIZE_MAX) {
+        const auto n=2*nonzero;
+        if (std::min(stream_size(n,0,best.bits),stream_size(n,1,best.bits))>=best.payload.size()) return;
+    }
+    U pairs;
+    pairs.reserve(2*nonzero);
+    size_t previous=0;
+    for (size_t i=0;i<values.size();++i) if (values[i]) {
+        pairs.push_back(i+1-previous);
+        pairs.push_back(values[i]);
+        previous=i+1;
+    }
+    add(pairs,index,index);
+}
+
+Packed Packing::finish(SearchBudget budget) {
+    if (budget!=SearchBudget::Fast && raw.size()>=256) {
+        auto next=compress<1,true>(raw);
+        if (next.size()<best.payload.size()) best.payload=std::move(next);
+    }
+    return std::move(best);
+}
+
+Packed pack(const U& values,int mode,SearchBudget budget) {
+    Packing packing;
+    packing.add(values,mode==1?SIZE_MAX:0,mode==0?SIZE_MAX:0);
+    return packing.finish(budget);
 }
 
 size_t stream_size(size_t count,int mode,int bits) {
-    return mode==0 ? ((count+7)/8)*bits : count*8;
+    check(bits>=1 && bits<=64 && (mode==0 || mode==1),"排列参数错误");
+    return mode==0 ? ((count+7)/8)*bits : count*((bits+7)/8);
 }
+
+#ifdef MKTPACK_X86_JIT
+// 一次展开 32 行。把每个字节复制八份，逐位比较得到 0 或 -1，从高位到低位累积。
+__attribute__((target("avx2")))
+static size_t unpack_bits_avx2(const uint8_t* raw, uint64_t* out, size_t rows, int bits) {
+    const size_t plane = (rows + 7) / 8;
+    const auto repeat = _mm256_set_epi64x(0x0303030303030303, 0x0202020202020202, 0x0101010101010101, 0);
+    const auto mask = _mm256_set1_epi64x(0x8040201008040201ULL);
+    size_t i = 0;
+    for (; i + 32 <= rows; i += 32) {
+        for (int b = (bits - 1) & ~7; b >= 0; b -= 8) {
+            auto bytes = _mm256_setzero_si256();
+            for (int k = std::min(bits, b + 8); k-- > b;) {
+                const auto p = _mm256_broadcastd_epi32(_mm_loadu_si32(raw + k * plane + i / 8));
+                const auto v = _mm256_shuffle_epi8(p, repeat);
+                const auto bit = _mm256_cmpeq_epi8(_mm256_and_si256(v, mask), mask);
+                bytes = _mm256_sub_epi8(_mm256_add_epi8(bytes, bytes), bit);
+            }
+            auto* dst = reinterpret_cast<__m256i*>(out + i);
+            for (auto part : {_mm256_castsi256_si128(bytes), _mm256_extracti128_si256(bytes, 1)}) {
+                for (int j = 0; j < 4; ++j) {
+                    auto value = _mm256_cvtepu8_epi64(part);
+                    if (b + 8 < bits)
+                        value = _mm256_or_si256(value, _mm256_slli_epi64(_mm256_loadu_si256(dst), 8));
+                    _mm256_storeu_si256(dst++, value);
+                    part = _mm_srli_si128(part, 4);
+                }
+            }
+        }
+    }
+    return i;
+}
+
+// 从最高有效字节向低位叠加。四个独立的向量各处理四行。
+__attribute__((target("avx2")))
+static size_t unpack_bytes_avx2(const uint8_t* raw, uint64_t* out, size_t rows, int active) {
+    size_t i=0;
+    for (;i+16<=rows;i+=16) {
+        __m256i value[4];
+        for (int j=0;j<4;++j)
+            value[j]=_mm256_cvtepu8_epi64(_mm_loadu_si32(raw+(active-1)*rows+i+j*4));
+        for (int b=active-1;b-- > 0;) {
+            const auto* src=raw+b*rows+i;
+            for (int j=0;j<4;++j) {
+                auto bytes=_mm256_cvtepu8_epi64(_mm_loadu_si32(src+j*4));
+                value[j]=_mm256_or_si256(_mm256_slli_epi64(value[j],8),bytes);
+            }
+        }
+        for (int j=0;j<4;++j)
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out+i+j*4),value[j]);
+    }
+    return i;
+}
+#endif
 
 const uint64_t* unpack_stream(ByteSpan bytes, size_t offset, const Json& descriptor, size_t rows, uint64_t* output) {
     const size_t size=descriptor.at("size"),raw_size=descriptor.at("raw_size");
     const int bits=descriptor.at("bits"),mode=descriptor.at("mode");
     check(offset<=bytes.size() && size<=bytes.size()-offset,"载荷截断");
-    check(bits>=1 && bits<=64 && (mode==0 || mode==1),"排列参数错误");
-    check(raw_size==stream_size(rows,mode,bits),"原始长度错误");
+    // v1 的字节排列补足 8 个平面，v2 只写有效字节。
+    auto expected=stream_size(rows,mode,bits);
+    if (mode==1 && descriptor.contains("transform")) expected=rows*8;
+    check(raw_size==expected,"原始长度错误");
 
     struct Scratch {
         struct FreeDCtx { void operator()(ZSTD_DCtx* ctx) const { ZSTD_freeDCtx(ctx); } };
@@ -109,7 +244,10 @@ const uint64_t* unpack_stream(ByteSpan bytes, size_t offset, const Json& descrip
     if (mode==0) {
         const size_t plane=(rows+7)/8;
         size_t i=0;
-        for (;i+8<=rows;i+=8) {
+#ifdef MKTPACK_X86_JIT
+        if (rows>=32 && dsl::backend()==dsl::Backend::Avx2) i=unpack_bits_avx2(raw,output,rows,bits);
+#endif
+        for (;i<rows;i+=8) {
             uint64_t acc[8]={};
             for (int b=0;b<bits;b+=8) {
                 uint64_t matrix=0;
@@ -118,46 +256,18 @@ const uint64_t* unpack_stream(ByteSpan bytes, size_t offset, const Json& descrip
                 const auto transposed=transpose8(matrix);
                 for (size_t j=0;j<8;++j) acc[j]|=((transposed>>(8*j))&255)<<b;
             }
-            std::memcpy(output+i,acc,sizeof(acc));
-        }
-        if (i<rows) {
-            uint64_t acc[8]={};
-            for (int b=0;b<bits;b+=8) {
-                uint64_t matrix=0;
-                const int width=std::min(8,bits-b);
-                for (int k=0;k<width;++k) matrix|=uint64_t(raw[(b+k)*plane+i/8])<<(8*k);
-                const auto transposed=transpose8(matrix);
-                for (size_t j=0;j<rows-i;++j) acc[j]|=((transposed>>(8*j))&255)<<b;
-            }
-            std::memcpy(output+i,acc,(rows-i)*sizeof(uint64_t));
+            std::memcpy(output+i,acc,std::min<size_t>(8,rows-i)*sizeof(uint64_t));
         }
     } else {
         const int active=(bits+7)/8;
-        if (active==1) {
-            for (size_t i=0;i<rows;++i) output[i]=raw[i];
-        } else if (active==2) {
-            const uint8_t* p0=raw;
-            const uint8_t* p1=raw+rows;
-            for (size_t i=0;i<rows;++i) output[i]=uint64_t(p0[i])|(uint64_t(p1[i])<<8);
-        } else if (active==3) {
-            const uint8_t* p0=raw;
-            const uint8_t* p1=raw+rows;
-            const uint8_t* p2=raw+2*rows;
-            for (size_t i=0;i<rows;++i) output[i]=uint64_t(p0[i])|(uint64_t(p1[i])<<8)|(uint64_t(p2[i])<<16);
-        } else if (active==4) {
-            const uint8_t* p0=raw;
-            const uint8_t* p1=raw+rows;
-            const uint8_t* p2=raw+2*rows;
-            const uint8_t* p3=raw+3*rows;
-            for (size_t i=0;i<rows;++i)
-                output[i]=uint64_t(p0[i])|(uint64_t(p1[i])<<8)|(uint64_t(p2[i])<<16)|(uint64_t(p3[i])<<24);
-        } else {
-            for (size_t i=0;i<rows;++i) output[i]=raw[i];
-            for (int b=1;b<active;++b) {
-                const uint8_t* plane_ptr=raw+size_t(b)*rows;
-                const int shift=b*8;
-                for (size_t i=0;i<rows;++i) output[i]|=uint64_t(plane_ptr[i])<<shift;
-            }
+        size_t first=0;
+#ifdef MKTPACK_X86_JIT
+        if (rows>=16 && dsl::backend()==dsl::Backend::Avx2) first=unpack_bytes_avx2(raw,output,rows,active);
+#endif
+        for (size_t i=first;i<rows;++i) output[i]=raw[i];
+        for (int b=1;b<active;++b) {
+            const uint8_t* p=raw+size_t(b)*rows;
+            for (size_t i=first;i<rows;++i) output[i]|=uint64_t(p[i])<<(8*b);
         }
     }
     return output;
@@ -231,9 +341,13 @@ std::pair<Json,size_t> header(ByteSpan bytes) {
 }
 Bytes assemble(const Json& header,const std::vector<Bytes>& payload) {
     const std::string text=header.dump();
-    auto encoded_header=compress(text,3);
+    auto encoded_header=compress<3>(text);
     if (encoded_header.size()>=text.size()) encoded_header.assign(text.begin(),text.end());
-    Bytes output(magic.begin(),magic.end());
+    size_t total=12+encoded_header.size();
+    for (const auto& bytes:payload) total+=bytes.size();
+    Bytes output;
+    output.reserve(total);
+    output.insert(output.end(),magic.begin(),magic.end());
     const uint32_t length=static_cast<uint32_t>(encoded_header.size());
     for (int i=0;i<4;++i) output.push_back(length>>(i*8));
     output.insert(output.end(),encoded_header.begin(),encoded_header.end());
@@ -267,16 +381,16 @@ void set_taker_encoding(Json& schema,bool enabled) {
     }
 }
 
-template<class Input>
-static std::vector<uint8_t> encode_impl(Input&& input,const Encoding& encoding) {
-    const Table& table=input;
+static Bytes encode_impl(const Table& table,Json schema,Columns& storage,const Encoding& encoding) {
+    ColumnViews columns;
     check(table.columns.contains("time"),"缺少 time");
     const auto& time=table.columns.at("time");
     const size_t rows=time.size();
     check(std::is_sorted(time.begin(),time.end()),"时间未排序");
     for (const auto& [name,values]:table.columns) {
         check(values.size()==rows,"列长度不一致");
-        const auto& spec=table.schema.at(name);
+        columns.emplace_hint(columns.end(),name,values);
+        const auto& spec=schema.at(name);
         const int scale=spec.value("scale",0);
         check(scale>=0 && scale<=18,"小数位数必须在0至18之间");
         const auto type=spec.at("type").get<std::string>();
@@ -289,13 +403,18 @@ static std::vector<uint8_t> encode_impl(Input&& input,const Encoding& encoding) 
                  {"last_time",rows?Json(time.back()):Json(nullptr)}};
     std::vector<Bytes> payload;
     header["column_version"]=2;
-    encode_columns(std::forward<Input>(input).columns,std::forward<Input>(input).schema,encoding,header,payload);
+    encode_columns(columns,storage,std::move(schema),encoding,header,payload);
     compact_columns(header);
     return assemble(header,payload);
 }
 
-std::vector<uint8_t> encode(const Table& table,const Encoding& encoding) {return encode_impl(table,encoding);}
-std::vector<uint8_t> encode(Table&& table,const Encoding& encoding) {return encode_impl(std::move(table),encoding);}
+Bytes encode(const Table& table,const Encoding& encoding) {
+    Columns storage;
+    return encode_impl(table,table.schema,storage,encoding);
+}
+Bytes encode(Table&& table,const Encoding& encoding) {
+    return encode_impl(table,std::move(table.schema),table.columns,encoding);
+}
 static Table decode_selected(ByteSpan bytes,const std::vector<std::string>* requested) {
     auto [description,offset]=header(bytes);
     if (description.value("column_version",1)==2 || description.value("codec","")=="predictive")
