@@ -316,12 +316,12 @@ void consolidate(DB& db, const Options& options, const std::string& group, const
         auto table=merge(tables);
         if (table.columns.contains("taker_buy_volume")) set_taker_encoding(table.schema,options.lossy_taker);
         const auto& time=table.columns.at("time");
-        auto bytes=encode(table);
+        const auto bytes=encode(table);
         std::vector<fs::path> deferred_unlink;
         db.exec("BEGIN IMMEDIATE");
         update_group_schema(db,group,bytes);
         const auto target=db.store.write_blob(group_key,group,symbol_key,symbol,target_period,
-                                              time.front(),time.back(),static_cast<int64_t>(time.size()),std::move(bytes));
+                                              time.front(),time.back(),static_cast<int64_t>(time.size()),bytes);
         for (const auto& item:items) {
             if (item.id==target) continue;
             db.remap_file(item.id,target);
@@ -377,12 +377,12 @@ void store_source(DB& db, const Options& options, const std::string& group,
     auto combined=merge(tables);
     if (combined.columns.contains("taker_buy_volume")) set_taker_encoding(combined.schema,options.lossy_taker);
     const auto& time=combined.columns.at("time");
-    auto bytes=encode(combined);
+    const auto bytes=encode(combined);
     std::vector<fs::path> deferred_unlink;
     db.exec("BEGIN IMMEDIATE");
     update_group_schema(db,group,bytes);
     const auto target=db.store.write_blob(group_key,group,symbol_key,symbol,target_period,
-                                          time.front(),time.back(),static_cast<int64_t>(time.size()),std::move(bytes));
+                                          time.front(),time.back(),static_cast<int64_t>(time.size()),bytes);
     for (const auto& entry:replaced) {
         if (entry.id==target) continue;
         db.remap_file(entry.id,target);

@@ -120,7 +120,7 @@ def make_release_zip(zip_path: Path, meta: dict, data_dir: Path | None = None, s
     return len(raw_bytes), hashlib.sha256(raw_bytes).hexdigest()
 
 
-def test_cold_batch_replay_and_next_append(tmp_path):
+def test_cold_volume_replace_and_next_append(tmp_path):
     rng = np.random.default_rng(11)
 
     def source(name, sizes):
@@ -140,7 +140,7 @@ def test_cold_batch_replay_and_next_append(tmp_path):
         old = db.execute('SELECT id,bytes FROM blob ORDER BY id').fetchall()
     assert len(old) == 2
 
-    # A 的修订版在空卷放得下，在原卷放不下。整批回滚后 A 和 C 都应进入第二卷。
+    # A 的修订版在空卷放得下，在原卷放不下。撤销这次写入后，A 和 C 都应进入第二卷。
     delta = source('delta', {'A': 8500, 'C': 1})
     mktpack.merge_dataset(base, delta)
     with closing(sqlite3.connect(first)) as db:
@@ -159,6 +159,27 @@ def test_cold_batch_replay_and_next_append(tmp_path):
     for symbol, root in [('A', delta), ('B', original), ('C', delta), ('D', extra)]:
         assert mktpack.open(base)['tick'].read(symbol=symbol).equals(
             mktpack.open(root)['tick'].read(symbol=symbol))
+
+
+def test_cold_volume_with_extra_blob_index(tmp_path):
+    original, delta, base = (tmp_path / name for name in ('original', 'delta', 'packed'))
+    with closing(init_loose_dataset(original)) as db:
+        add_mkp(original, db, 'tick', 'A', 2024, [ms('2024-01-01')], ['1'])
+    cli(original, 'package', base, '--max-file-size', '1MiB')
+    first = base / 'mkt.data.1'
+    with closing(sqlite3.connect(first)) as db:
+        db.execute('CREATE INDEX extra ON blob(bytes)')
+
+    # 载荷本身能放入末卷，连同索引则会超限。
+    times = np.arange(145000) * 60000 + ms('2024-01-01')
+    values = [str(v) for v in np.random.default_rng(12).integers(0, 2**32, len(times))]
+    with closing(init_loose_dataset(delta)) as db:
+        add_mkp(delta, db, 'tick', 'B', 2024, times, values)
+    mktpack.merge_dataset(base, delta)
+    with closing(sqlite3.connect(first)) as db:
+        assert db.execute('SELECT count(*) FROM blob').fetchone() == (1,)
+    assert (base / 'mkt.data.2').stat().st_size <= 1024 * 1024
+    assert mktpack.open(base)['tick'].read(symbol='B').equals(mktpack.open(delta)['tick'].read(symbol='B'))
 
 
 def test_single_hot_volume_and_tail_cold_append(tmp_path):

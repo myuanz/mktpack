@@ -92,7 +92,7 @@ public:
         appending_existing_ = false;
     }
 
-    std::string append(std::span<const Blob> batch) {
+    std::string append(int64_t id, std::span<const uint8_t> payload, const std::string& label) {
         for (;;) {
             if (!current_) {
                 current_name_ = "mkt.data." + std::to_string(next_id_++);
@@ -102,11 +102,10 @@ public:
                 created.push_back(disk_path);
                 appending_existing_ = false;
             }
-            if (current_->try_blobs(batch)) {
+            if (current_->try_blob(id, payload, label)) {
                 if (appending_existing_) appended_tail = true;
                 return current_name_;
             }
-            if (batch.size() > 1) return {};
             close(true);
         }
     }
@@ -260,8 +259,8 @@ Json merge_dataset(const fs::path& target, const fs::path& source, const MergeOp
                 const bool existed = exists_stmt.next();
                 sqlite3_reset(exists_stmt.statement);
 
-                store.write_blob(gid, group, sid, symbol, period, first_time, last_time, rows,
-                                 read_src_payload(src_id, group, symbol, period, vol_path));
+                const auto bytes = read_src_payload(src_id, group, symbol, period, vol_path);
+                store.write_blob(gid, group, sid, symbol, period, first_time, last_time, rows, bytes);
                 ++merged_files;
                 if (existed) ++updated_files;
                 else ++inserted_files;
@@ -402,23 +401,16 @@ Json compact(const fs::path& root, const CompactOptions& options) {
     cold_assignments.reserve(cold_items.size());
 
     try {
-        BlobBatch<> pending;
-        auto publish = [&](std::span<const Blob> batch) {
-            const auto vpath = cold_writer.append(batch);
-            if (vpath.empty()) return false;
-            for (const auto& item : batch) {
-                cold_assignments.emplace_back(item.id, vpath);
-                if (options.progress)
-                    options.progress("归档 " + item.label + " → " + vpath +
-                                     " (" + std::to_string(cold_assignments.size()) + "/" + std::to_string(cold_items.size()) + ")");
-            }
-            return true;
-        };
-        for (const auto* item : cold_items) {
-            auto label = item->group_name + "/" + item->symbol_name + "/" + std::to_string(item->period) + ".mkp";
-            pending.push({item->id, std::move(label), read_item(*item)}, publish);
+        for (size_t i = 0; i < cold_items.size(); ++i) {
+            const auto& item = *cold_items[i];
+            const auto label = item.group_name + "/" + item.symbol_name + "/" + std::to_string(item.period) + ".mkp";
+            const auto bytes = read_item(item);
+            const auto vpath = cold_writer.append(item.id, bytes, label);
+            cold_assignments.emplace_back(item.id, vpath);
+            if (options.progress)
+                options.progress("归档 " + label + " → " + vpath +
+                                 " (" + std::to_string(i + 1) + "/" + std::to_string(cold_items.size()) + ")");
         }
-        pending.flush(publish);
         cold_writer.close(true);
 
         if (!hot_items.empty()) {

@@ -287,7 +287,7 @@ def test_full_package_preserves_index_metadata(source, tmp_path):
     assert mktpack.open(filtered)['kline'].describe()['schema']['value']['scale'] == original_scale
 
 
-def test_cold_volume_rollover_preserves_batch(source, tmp_path):
+def test_cold_volume_rollover_preserves_entries(source, tmp_path):
     root, db = source
     times = np.arange(18000) * 60000 + milliseconds('2024-01-01')
     values = [str(v) for v in np.random.default_rng(7).integers(0, 2**32, len(times))]

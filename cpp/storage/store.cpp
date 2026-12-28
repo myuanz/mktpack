@@ -22,6 +22,27 @@ uint64_t sqlite_file_size(Database& db) {
 WritableVolume::WritableVolume(const fs::path& path, int flags, std::optional<uint64_t> limit)
     : Database(path, flags), limit_(limit) {
     exec("PRAGMA journal_mode=MEMORY");
+    if (!limit_) return;
+    Statement size(*this, "PRAGMA page_size");
+    size.next();
+    page_size_ = size.integer(0);
+    pages_.emplace(*this, "PRAGMA page_count");
+
+    // 外部调整过页布局或为 blob 增加索引、触发器的卷仍逐条试写。
+    int reserved = -1;
+    sqlite3_file_control(db, "main", SQLITE_FCNTL_RESERVE_BYTES, &reserved);
+    Statement vacuum(*this, "PRAGMA auto_vacuum");
+    Statement extra(*this, "SELECT 1 FROM sqlite_schema WHERE tbl_name='blob' AND type IN ('index','trigger') LIMIT 1");
+    can_reserve_ = !reserved && vacuum.next() && !vacuum.integer(0) && !extra.next();
+}
+
+uint64_t WritableVolume::refresh_size() {
+    pages_->next();
+    const auto size = pages_->integer(0) * page_size_;
+    sqlite3_reset(pages_->statement);
+    budget_pages_ = size < *limit_ ? (*limit_ - size) / page_size_ : 0;
+    if (budget_pages_) --budget_pages_;  // SQLite 跳过锁字节所在页
+    return size;
 }
 
 void WritableVolume::begin_blob_batch() {
@@ -33,6 +54,32 @@ void WritableVolume::begin_blob_batch() {
     if (!limit_) return;
     Statement any(*this, "SELECT 1 FROM blob LIMIT 1");
     has_entries_ = any.next();
+    budget_pages_ = 0;
+}
+
+bool WritableVolume::reserve_blob(size_t bytes) {
+    if (!can_reserve_ || !has_entries_) return false;
+    // blob 表只有整数主键。SQLite 3.54 的 B 树最多 20 层，每层重平衡至多增 4 页，根加深另占 1 页。
+    constexpr uint64_t tree_pages = 20 * 4 + 1;
+    const auto overflow = page_size_ - 4;
+    const auto need = tree_pages + (bytes + overflow - 1) / overflow;
+    if (budget_pages_ < need) refresh_size();
+    if (budget_pages_ < need) return false;
+    budget_pages_ -= need;
+    return true;
+}
+
+bool WritableVolume::try_blob(int64_t id, std::span<const uint8_t> bytes, const std::string& label) {
+    if (!insert_) {
+        exec("CREATE TABLE blob(id INTEGER PRIMARY KEY,bytes BLOB NOT NULL)");
+        insert_.emplace(*this, "INSERT INTO blob(id,bytes) VALUES(?,?)");
+    }
+    auto write = [&] { insert_blob(*insert_, id, bytes); };
+    if (limit_ && reserve_blob(bytes.size())) {
+        write();
+        return true;
+    }
+    return try_append(label, write);
 }
 
 void copy_sqlite_file(Database& source, Database& destination) {
@@ -255,7 +302,6 @@ void PayloadStore::begin_hot_batch() {
 
 void PayloadStore::commit_hot_batch() {
     if (!packed_) return;
-    pending_.flush([&](auto items) { return write_batch(items); });
     if (hot_db_ && hot_in_txn_) {
         hot_db_->exec("COMMIT");
         hot_in_txn_ = false;
@@ -265,7 +311,6 @@ void PayloadStore::commit_hot_batch() {
 
 void PayloadStore::rollback_hot_batch() {
     if (!packed_) return;
-    pending_ = {};
     if (hot_db_ && hot_in_txn_) {
         sqlite3_exec(hot_db_->db, "ROLLBACK", nullptr, nullptr, nullptr);
         hot_in_txn_ = false;
@@ -337,33 +382,30 @@ std::vector<uint8_t> PayloadStore::read(const TimefileEntry& entry,
     return read_blob(q, entry.id, label);
 }
 
-bool PayloadStore::write_batch(std::span<const PendingBlob> batch) {
-    ensure_hot_open();
+int64_t PayloadStore::write_to_hot(int64_t id, std::span<const uint8_t> bytes, const std::string& label) {
     for (;;) {
-        if (!hot_in_txn_) {
+        ensure_hot_open();
+        const bool local_txn = !hot_in_txn_;
+        if (local_txn) {
             hot_db_->begin_blob_batch();
             hot_in_txn_ = true;
         }
-        if (hot_db_->try_blobs(batch)) break;
-        if (batch.size() > 1) return false;
+        if (hot_db_->try_blob(id, bytes, label)) {
+            if (local_txn) {
+                const int64_t vol_id = active_hot_vol_id_;
+                close_hot_volume(true);
+                return vol_id;
+            }
+            return active_hot_vol_id_;
+        }
         open_hot_volume(active_hot_num_ + 1);
     }
-    Statement update(db_, "UPDATE __timefile__ SET volume_id=? WHERE id=?");
-    for (const auto& item : batch) {
-        if (item.previous && item.previous != active_hot_vol_id_) needs_prune_ = true;
-        update.integer(1, active_hot_vol_id_);
-        update.integer(2, item.id);
-        update.next();
-        sqlite3_reset(update.statement);
-    }
-    if (!hot_batch_mode_) close_hot_volume(true);
-    return true;
 }
 
 int64_t PayloadStore::write_blob(int64_t group_id, const std::string& group,
                                  int64_t symbol_id, const std::string& symbol,
                                  int period, int64_t first_time, int64_t last_time, int64_t rows,
-                                 std::vector<uint8_t> bytes) {
+                                 std::span<const uint8_t> bytes) {
     if (!packed_) {
         const auto target = loose_path(group, symbol, period);
         fs::create_directories(target.parent_path());
@@ -392,7 +434,7 @@ int64_t PayloadStore::write_blob(int64_t group_id, const std::string& group,
         return upsert.integer(0);
     }
 
-    // 先分配稳定 id，批次确定落在哪一卷后再回填 volume_id。
+    // 先分配稳定 id，写入成功后回填 volume_id。
     Statement upsert(db_, "INSERT INTO __timefile__(group_id,symbol_id,period,first_time,last_time,rows,volume_id) "
                           "VALUES(?,?,?,?,?,?,NULL) "
                           "ON CONFLICT(group_id,symbol_id,period) DO UPDATE "
@@ -407,12 +449,15 @@ int64_t PayloadStore::write_blob(int64_t group_id, const std::string& group,
     upsert.next();
     const int64_t id = upsert.integer(0);
 
-    auto label = group + "/" + symbol + "/" + std::to_string(period) + ".mkp";
-    PendingBlob item{{id, std::move(label), std::move(bytes)}, upsert.integer(1)};
-    if (hot_batch_mode_ && volume_limit_)
-        pending_.push(std::move(item), [&](auto items) { return write_batch(items); });
-    else
-        write_batch({&item, 1});
+    const auto label = group + "/" + symbol + "/" + std::to_string(period) + ".mkp";
+    const int64_t vol_id = write_to_hot(id, bytes, label);
+    const auto previous = upsert.integer(1);
+    if (previous && previous != vol_id) needs_prune_ = true;
+
+    Statement set_vol(db_, "UPDATE __timefile__ SET volume_id=? WHERE id=?");
+    set_vol.integer(1, vol_id);
+    set_vol.integer(2, id);
+    set_vol.next();
     return id;
 }
 

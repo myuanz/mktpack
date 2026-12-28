@@ -129,12 +129,15 @@ inline std::map<int64_t,std::vector<uint8_t>> read_volume(Database& database,std
 }
 
 inline void insert_blob(Statement& insert,int64_t id,std::span<const uint8_t> bytes) {
+    // SQLITE_STATIC 借用调用方的缓冲区，异常退出时也要解除绑定。
+    struct Reset {
+        sqlite3_stmt* stmt;
+        ~Reset() { sqlite3_reset(stmt); sqlite3_clear_bindings(stmt); }
+    } reset{insert.statement};
     insert.integer(1,id);
-    if(sqlite3_bind_blob64(insert.statement,2,bytes.data(),bytes.size(),SQLITE_TRANSIENT)!=SQLITE_OK)
+    if(sqlite3_bind_blob64(insert.statement,2,bytes.data(),bytes.size(),SQLITE_STATIC)!=SQLITE_OK)
         throw std::runtime_error(sqlite3_errmsg(sqlite3_db_handle(insert.statement)));
     insert.next();
-    sqlite3_reset(insert.statement);
-    sqlite3_clear_bindings(insert.statement);
 }
 
 inline void slice(Table& table, int64_t start, int64_t end) {
