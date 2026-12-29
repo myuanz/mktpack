@@ -22,10 +22,26 @@ def test_exact_roundtrip(tmp_path):
     assert raw.read(rewritten).equals(restored)
 
 
+def test_dsl_edition(tmp_path):
+    path = tmp_path / "edition.mkp"
+    table = pa.table({"time": [1, 2], "x": [3, 4]})
+    raw.write(path, table)
+    program = raw.info(path)["program"]
+    assert program["source"] == "edition!(2026)"
+    assert program["defaults"].splitlines()[0] == "edition!(2026)"
+    for source in ("", "x {return x}", "\nedition!(2026)", "// comment\nedition!(2026)", "edition!(2026) x {return x}"):
+        with pytest.raises(RuntimeError, match="第一行"):
+            raw.write(path, table, program=source)
+    with pytest.raises(RuntimeError, match="不支持的 DSL 版本.*2027"):
+        raw.write(path, table, program="edition!(2027)\nx {return x}")
+    with pytest.raises(RuntimeError, match="2:1"):
+        raw.write(path, table, program="edition!(2026)\r\n!")
+
+
 def test_custom_dsl_rewrite_and_merge(tmp_path):
     from mktpack import _native
 
-    source = "high {return high} low {return low}"
+    source = "edition!(2026)\nhigh {return high} low {return low}"
     table = pa.table({"time": [1, 2], "open": [10, 20], "close": [10, 20],
                       "high": [10, 19], "low": [11, 20]})
     first, second, target = (tmp_path / name for name in ("a.mkp", "b.mkp", "out.mkp"))
@@ -40,7 +56,7 @@ def test_custom_dsl_rewrite_and_merge(tmp_path):
 
     before = target.read_bytes()
     valid = table.set_column(3, "high", pa.array([10, 20])).set_column(4, "low", pa.array([10, 20]))
-    for other in (source + "\n", "high {return high-high'} low {return low}", ""):
+    for other in (source + "\n", "edition!(2026)\nhigh {return high-high'} low {return low}", None):
         raw.write(second, valid, program=other)
         with pytest.raises(RuntimeError, match="不同 DSL"):
             _native.merge([str(first), str(second)], str(target))
@@ -48,7 +64,7 @@ def test_custom_dsl_rewrite_and_merge(tmp_path):
 
 
 def test_custom_dsl_external_parameters(tmp_path):
-    source = "x {return x - @offset}"
+    source = "edition!(2026)\nx {return x - @offset}"
     data = pa.table({"time": [1, 2], "x": [Decimal("1.00"), Decimal("2.30")]})
     path = tmp_path / "external.mkp"
     raw.write(path, data, program=source, parameters={"x": {"offset": 4}})
@@ -59,13 +75,13 @@ def test_custom_dsl_external_parameters(tmp_path):
     assert header["program"]["source"] == source and "metadata" not in header
     assert x["parameters"] == {"offset": 4} and x["scale"] == 2
     assert raw.read(path).equals(restored)
-    raw.write(path, restored, program="x {return x}")
-    assert raw.info(path)["program"]["source"] == "x {return x}"
+    raw.write(path, restored, program="edition!(2026)\nx {return x}")
+    assert raw.info(path)["program"]["source"] == "edition!(2026)\nx {return x}"
 
 
 def test_search_budget(tmp_path):
     path = tmp_path / "budget.mkp"
-    source = "x {return minimize!(x, x-p, x-q)}"
+    source = "edition!(2026)\nx {return minimize!(x, x-p, x-q)}"
     x = [(i + 1) ** 3 for i in range(4096)]
     # p 在四段样本上完全命中，q 在全块只失配四行
     p = [v if i % 1280 < 256 else 0 for i, v in enumerate(x)]
@@ -174,7 +190,7 @@ def test_partial_schema(tmp_path):
         "price": {"scale_group": "book"}, "base": {"scale_group": "book"},
         "rate": {"scale": 3}, "mark": {"type": "decimal"},
     }
-    raw.write(path, table, schema=schema, program="price {return price - base}")
+    raw.write(path, table, schema=schema, program="edition!(2026)\nprice {return price - base}")
     header = raw.info(path)
     columns = {c["name"]: c for c in header["columns"]}
     for name in ("price", "base"):

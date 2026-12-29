@@ -439,7 +439,7 @@ int main() {
             auto source=db.source("BTCUSDT-"+day+".zip","oi","BTCUSDT",day);
             store_source(db,p,"oi","BTCUSDT",day,source,std::move(t));
         };
-        const std::string a="x { return x }", b="x { return x-x' }";
+        const std::string a="edition!(2026)\nx { return x }", b="edition!(2026)\nx { return x-x' }";
         put("2024-01-01",1,a);
         put("2024-01-02",2,b);
         consolidate(db,p,"oi","BTCUSDT");

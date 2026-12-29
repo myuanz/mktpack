@@ -27,7 +27,8 @@ struct ColumnEncoding {
 };
 enum class SearchBudget { Fast, Balanced, Exhaustive };
 struct Encoding {
-    std::string program;
+    static constexpr char edition[] = "edition!(2026)";
+    std::string program = edition;
     std::map<std::string,ColumnEncoding> columns;
     SearchBudget budget = SearchBudget::Balanced;
 };

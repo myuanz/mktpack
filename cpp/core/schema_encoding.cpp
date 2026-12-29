@@ -172,6 +172,7 @@ std::string predictive_target(Json& descriptions, const ColumnIds& ids, size_t c
 Encoding schema_encoding(const ColumnViews& columns, Json& descriptions, const ColumnIds& ids,
                          const std::vector<bool>& specified, std::vector<bool>& constants) {
     Encoding result;
+    result.program += '\n';
     const Predictions predictions{descriptions, ids};
     const bool ohlc = has_ohlc(columns);
     if (ohlc && !(specified[ids.at("high")] && specified[ids.at("low")])) {

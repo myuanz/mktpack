@@ -8,8 +8,12 @@ void expect(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 
+Scope parse_body(std::string_view body) {
+    return parse("edition!(2026)\n" + std::string(body));
+}
+
 void turnover() {
-    const auto program = parse(R"(
+    const auto program = parse_body(R"(
         col time: timestamp
         col last_price: real(2)
         col volume: integer
@@ -43,7 +47,7 @@ void turnover() {
 }
 
 void minute_bars() {
-    const auto program = parse(R"(
+    const auto program = parse_body(R"(
         col close: real(2)
         col money: real(2)
         col volume: integer
@@ -66,7 +70,7 @@ void minute_bars() {
 }
 
 void sharing() {
-    const auto program = parse(R"(
+    const auto program = parse_body(R"(
         {
             last { return adaptive(last, last - mid) }
             mid = trunc((bid + ask) / 2, 2)
@@ -87,7 +91,7 @@ void sharing() {
 }
 
 void order_book() {
-    const auto program = parse(R"(
+    const auto program = parse_body(R"(
         prices = [bp1, bp2, bp3, bp4, bp5]
         sizes = [bq1, bq2, bq3, bq4, bq5]
         pos = find_nonzero(prices', bp1)
@@ -104,7 +108,7 @@ void order_book() {
 }
 
 void strategies() {
-    const auto program = parse(R"(
+    const auto program = parse_body(R"(
         adaptive(x, residual) {
             a = minimize!(residual, x - x', x)
             b = zigzag(gcd(a))
@@ -132,14 +136,14 @@ void strategies() {
            layout.args.at(2).token.text == "byteplane", "物理排列顺序");
     expect(std::get<Strategy>(program.statements.at(1)).body.result.kind == Kind::Minimize, "直接返回候选列表");
 
-    const auto nested = parse("minimize = [x,y] a = minimize!(get(minimize,0,x), minimize!(x,y))");
+    const auto nested = parse_body("minimize = [x,y] a = minimize!(get(minimize,0,x), minimize!(x,y))");
     const auto& decision = std::get<Definition>(nested.statements.at(1)).value;
     expect(decision.kind == Kind::Minimize && decision.args.at(0).kind == Kind::Call &&
            decision.args.at(1).kind == Kind::Minimize, "区分普通调用与嵌套的编码决策");
 }
 
 void grouping() {
-    const auto program = parse(std::string(R"(
+    const auto program = parse_body(std::string(R"(
         { { _v2 { return f() } f() { return -x'' / 2 * y - (a - b)' + -3 } } }
         v = [x, y]''
     )"));
@@ -166,7 +170,7 @@ void grouping() {
 }
 
 void comments_and_unicode() {
-    const auto program = parse(
+    const auto program = parse_body(
         "// 行首注释\r\n"
         "col 成交额: real(2) // 忽略 } 和 @\r"
         "折算(单价, δ2) { return 单价 / // 分母在下一行\n"
@@ -176,20 +180,20 @@ void comments_and_unicode() {
         "    return 折算(𐐀', @倍率)\n"
         "} // 文件末尾");
     const auto& column = std::get<Column>(program.statements.at(0));
-    expect(column.name.text == "成交额" && column.name.at.line == 2 &&
+    expect(column.name.text == "成交额" && column.name.at.line == 3 &&
            column.name.at.column == 5, "中文列名及位置");
     const auto& strategy = std::get<Strategy>(program.statements.at(1));
     const auto& ratio = strategy.body.result;
     expect(strategy.name.text == "折算" && strategy.parameters.at(1).text == "δ2" &&
            ratio.kind == Kind::Divide && ratio.args.at(1).token.text == "δ2" &&
-           ratio.args.at(1).token.at.line == 4, "注释与除法");
+           ratio.args.at(1).token.at.line == 5, "注释与除法");
     const auto& target = std::get<Target>(program.statements.at(2));
     const auto& arg = target.body.result.args.at(0);
     expect(arg.kind == Kind::History && arg.args.at(0).token.text == "𐐀" &&
            target.body.result.args.at(1).token.text == "倍率", "补充平面字符与块参数");
-    expect(parse("// 只有注释").statements.empty(), "只有注释的程序");
+    expect(parse_body("// 只有注释").statements.empty(), "只有注释的程序");
 
-    const auto names = parse("é = e\u0301");
+    const auto names = parse_body("é = e\u0301");
     const auto& definition = std::get<Definition>(names.statements.at(0));
     expect(definition.name.text == "é" && definition.value.token.text == "e\u0301",
            "保留标识符的原始拼写");
@@ -197,9 +201,9 @@ void comments_and_unicode() {
 
 void reject(std::string_view source, std::size_t line, std::size_t column) {
     try {
-        parse(source);
+        parse_body(source);
     } catch (const ParseError& error) {
-        if (error.at.line == line && error.at.column == column) return;
+        if (error.at.line == line + 1 && error.at.column == column) return;
         throw;
     }
     throw std::runtime_error("未拒绝错误输入 " + std::string(source));
@@ -214,10 +218,10 @@ int main() {
     strategies();
     grouping();
     comments_and_unicode();
-    const auto program = parse("a=minimize!(\n  _x, _x, 001, 9223372036854775808)");
+    const auto program = parse_body("a=minimize!(\n  _x, _x, 001, 9223372036854775808)");
     const auto& args = std::get<Definition>(program.statements.at(0)).value.args;
     expect(args.size() == 4 && args[0].token.text == "_x" && args[1].token.text == "_x", "重复候选");
-    expect(args[0].token.at.line == 2 && args[0].token.at.column == 3, "引用源码位置");
+    expect(args[0].token.at.line == 3 && args[0].token.at.column == 3, "引用源码位置");
     expect(args[2].token.text == "001" && args[3].token.text == "9223372036854775808", "保留整数原文");
     reject("a=1.5", 1, 4);
     reject("a=x’", 1, 4);
@@ -236,7 +240,7 @@ int main() {
     reject("x {\r\n  return\r\n}", 3, 1);
     reject("x { a=1 }", 1, 9);
     reject("x { try constant(x) return x }", 1, 9);
-    expect(parse("try { return try }").statements.size() == 1, "try 可作列名");
+    expect(parse_body("try { return try }").statements.size() == 1, "try 可作列名");
     reject("x { return 1 return 2 }", 1, 14);
     reject("{ x { return 1 }\n", 2, 1);
     reject("x { return 1 } }", 1, 16);

@@ -210,7 +210,7 @@ NB_MODULE(_native, module) {
             nb::gil_scoped_release release;
             auto table=mktpack::read(path);
             result=mktpack::file_result(table);
-            if (table.encoding && !table.encoding->program.empty()) {
+            if (table.encoding && table.encoding->program != mktpack::Encoding::edition) {
                 mktpack::Json saved={{"source",table.encoding->program},{"schema",std::move(table.schema)}};
                 for (const auto& [name,options]:table.encoding->columns)
                     saved["parameters"][name]=options.parameters;

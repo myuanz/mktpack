@@ -26,7 +26,7 @@ void expect(bool condition, const char* message) {
 }
 
 ProgramIR program(std::string_view source, std::initializer_list<InputColumn> columns) {
-    return compile(parse(source), columns);
+    return compile(parse("edition!(2026)\n" + std::string(source)), columns);
 }
 
 void round_trip(const NumericPlan& plan, const Columns& source, const Values& expected,
@@ -267,7 +267,7 @@ void selections_and_diagnostics() {
         overflowing.encode(42, 0, [](auto, auto) { return high; });
         throw std::runtime_error("应报告 checked 乘法溢出");
     } catch (const CandidateError& error) {
-        expect(error.issue == CandidateIssue::MathOverflow && error.at.line == 2, "溢出候选的算式位置");
+        expect(error.issue == CandidateIssue::MathOverflow && error.at.line == 3, "溢出候选的算式位置");
     }
     choices[1].index = 2;
     const NumericPlan bare(ir, 0, choices);
@@ -278,7 +278,7 @@ void selections_and_diagnostics() {
         NumericPlan(ir, 0, choices);
         throw std::runtime_error("无效编号应报错");
     } catch (const CompileError& error) {
-        expect(error.at.line == 2, "选择错误保留候选位置");
+        expect(error.at.line == 3, "选择错误保留候选位置");
     }
 
     auto choose = program(R"(

@@ -1,3 +1,5 @@
+edition!(2026)
+
 time { return adaptive(time, time - time' - 500) }
 
 turnover {

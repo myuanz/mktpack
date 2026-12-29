@@ -17,7 +17,7 @@ void expect(bool condition, const char* message) {
 }
 
 ProgramIR program(std::string_view source, std::initializer_list<InputColumn> columns) {
-    return compile(parse(source), columns);
+    return compile(parse("edition!(2026)\n" + std::string(source)), columns);
 }
 
 void dependencies(const TargetPath& path, std::initializer_list<std::pair<ColumnId, std::size_t>> expected) {
@@ -37,7 +37,7 @@ void reject(std::string_view source, std::initializer_list<InputColumn> columns,
         program(source, columns);
     } catch (const CompileError& error) {
         if (std::string_view(error.what()).find(message) != std::string_view::npos &&
-            (!line || error.at.line == line) && (!column || error.at.column == column)) return;
+            (!line || error.at.line == line + 1) && (!column || error.at.column == column)) return;
         throw;
     }
     throw std::runtime_error("未拒绝错误程序 " + std::string(source));
@@ -57,9 +57,9 @@ void sharing_and_order() {
     const auto& other = node(ir, ir.targets.at(1).result);
     auto mid = last.args.at(1);
     expect(mid.node == other.args.at(1).node, "共享具名定义");
-    expect(mid.at.line == 3 && other.args[1].at.line == 5, "独立保留引用位置");
+    expect(mid.at.line == 4 && other.args[1].at.line == 6, "独立保留引用位置");
     expect(node(ir, mid).op == Op::Trunc && node(ir, mid).type == real2 &&
-           node(ir, mid).at.line == 4, "前向定义的位置和类型");
+           node(ir, mid).at.line == 5, "前向定义的位置和类型");
     const auto& divide = node(ir, node(ir, mid).args.at(0));
     expect(divide.op == Op::Divide && divide.args.size() == 2 && divide.type == integer,
            "显式截断可指定更高的商尺度，除法保留原操作数");
@@ -227,7 +227,7 @@ void block_parameters_and_adaptive() {
     auto named_column = program("\nadaptive { return adaptive(adaptive, adaptive-adaptive') }", {{"adaptive", integer}});
     const auto layout_root = named_column.targets.at(0).result;
     expect(node(named_column, layout_root).op == Op::Zstd &&
-           node(named_column, layout_root).at.line == 2, "库策略和输入列同名，生成的节点保留调用位置");
+           node(named_column, layout_root).at.line == 3, "库策略和输入列同名，生成的节点保留调用位置");
     const auto planes = node(named_column, layout_root).args.at(0);
     const auto stream = node(named_column, node(named_column, planes).args.at(0)).args.at(0);
     const auto residuals = node(named_column, node(named_column, stream).args.at(0)).args.at(0);

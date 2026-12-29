@@ -50,7 +50,7 @@ Table sample(size_t n, int64_t initial) {
 }
 
 Encoding options(int64_t k) {
-    Encoding encoding{R"(
+    Encoding encoding{R"(edition!(2026)
         time {return time - time'}
         a {return a - a'}
         b {return b - 2*b' + b''}
@@ -152,7 +152,7 @@ void book_defaults() {
             t.columns["x"].push_back(i % 2 ? INT64_MIN + i : INT64_MAX - i);
             t.columns["y"].push_back(scale + i);
         }
-        const std::string prefix = R"(
+        const std::string prefix = R"(edition!(2026)
             time {return time} a {return a} b {return b} c {return c} d {return d} p {return p}
             keys = [a,b,a,c,d]
             nexts = [y,c,d,p]
@@ -199,7 +199,7 @@ void arithmetic() {
     auto table = sample(1031, 17);
     table.columns["a"][0] = INT64_MAX;
     table.columns["a"][1] = INT64_MIN;
-    Encoding encoding{R"(
+    Encoding encoding{R"(edition!(2026)
         a {return a}
         b {return b - max(a+a,1)}
         c {return c - (a*3)/3}
@@ -230,7 +230,7 @@ void shared_mid() {
     for (auto body : {"a {return a-mid} b {return b-mid}",
                       "a {return a-mid-b'} b {return b-mid-a'}",
                       "a {return a-mid-a''} b {return b-mid}"}) {
-        Encoding e{std::string("p1 {return p1} p2 {return p2} mid=trunc((p1+p2)/2,0) ") + body};
+        Encoding e{std::string("edition!(2026)\np1 {return p1} p2 {return p2} mid=trunc((p1+p2)/2,0) ") + body};
         select_backend("interpreter");
         const auto bytes = encode(table, e);
         for (auto name : {"jit", "auto"}) {
@@ -261,7 +261,7 @@ void predicted_delta() {
             t.columns["volume"].push_back(i * i);
         }
         for (auto prediction : {"price * (volume-volume') * 17", "x' * price", "(price * 17) / 3"}) {
-            Encoding e{"price {return price} volume {return volume} x {return x-x'-" + std::string(prediction) + "}"};
+            Encoding e{"edition!(2026)\nprice {return price} volume {return volume} x {return x-x'-" + std::string(prediction) + "}"};
             select_backend("interpreter");
             auto bytes = encode(t, e);
             for (auto name : {"jit", "auto"}) {

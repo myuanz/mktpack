@@ -267,7 +267,7 @@ public:
         for (const auto& col : columns)
             implicit.names.emplace(col.name, add({BindingKind::Column, nullptr}));
         // 库策略单独绑定，调用者的局部定义不会改变其实现。
-        static const auto adaptive = parse(R"(
+        static const auto adaptive = parse(R"(edition!(2026)
             adaptive(x, residual) {
                 a = minimize!(residual, x - x', x)
                 b = zigzag(gcd(a))

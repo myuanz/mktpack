@@ -462,7 +462,7 @@ struct Program {
             auto* code = (plan.schema_target ? defaults : custom).get();
             if (predictive_v1) {
                 // 只翻译实际依赖的列，同列在其他块切换成常量不影响本列计划。
-                auto text = predictive_target(descriptions, ids, id);
+                auto text = std::string(Encoding::edition) + "\n" + predictive_target(descriptions, ids, id);
                 code = translated.emplace_back(compiled(text, inputs)).get();
                 target = &code->ir.targets.front();
             }
@@ -666,7 +666,7 @@ void encode_columns(ColumnViews& columns, Columns& storage, Json schema, const E
 Table decode_columns(ByteSpan bytes, Json& header, size_t offset, const std::vector<std::string>* requested,
                      std::span<ColumnBuffer> buffers) {
     const bool predictive_v1 = header.value("column_version", 1) == 1;
-    if (predictive_v1) header["program"] = {{"source", ""}};
+    if (predictive_v1) header["program"] = {{"source", Encoding::edition}};
     Program program(header, nullptr, nullptr, nullptr, requested);
     Table table;
     if (buffers.empty() && !predictive_v1) {

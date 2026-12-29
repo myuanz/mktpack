@@ -2,7 +2,7 @@
 
 mkp 过去使用大量独立定义的机制描述列，现在考虑使用 DSL 描述列，使其更有组合性，避免未来每次有新需求就得加新的类型. 
 
-新写的 MKP 块应当能独立说明每列怎样恢复。作者只写正向编码公式，读取者只选择列和时间区间。累计行情、分钟线和多档盘口使用同一套表达式，按原始口径返回。列描述的版次确定语言与数值语义。
+新写的 MKP 块应当能独立说明每列怎样恢复。作者只写正向编码公式，读取者只选择列和时间区间。累计行情、分钟线和多档盘口使用同一套表达式，按原始口径返回。DSL 的语法与数值语义由首行的 `edition!(2026)` 确定。
 
 以下十节按交付顺序排列。每节以可独立审查和验证的改动为界。
 
@@ -13,6 +13,7 @@ mkp 过去使用大量独立定义的机制描述列，现在考虑使用 DSL �
 ### 累计成交额
 
 ```text
+edition!(2026)
 col time: timestamp
 col last_price: real(2)
 col volume: integer
@@ -34,6 +35,7 @@ turnover {
 ### 分钟线
 
 ```text
+edition!(2026)
 col close: real(2)
 col money: real(2)
 col volume: integer
@@ -57,6 +59,7 @@ money {
 ### 共享表达式与历史
 
 ```text
+edition!(2026)
 {
     last { return adaptive(last, last - mid) }
     mid = trunc((bid + ask) / 2, 2)
@@ -74,6 +77,7 @@ price {
 ### 多档盘口
 
 ```text
+edition!(2026)
 prices = [bp1, bp2, bp3, bp4, bp5]
 sizes = [bq1, bq2, bq3, bq4, bq5]
 pos = find_nonzero(prices', bp1)
@@ -87,6 +91,7 @@ bq1 {
 ### 可复用策略
 
 ```text
+edition!(2026)
 adaptive(x, residual) {
     a = minimize!(residual, x - x', x)
     b = zigzag(gcd(a))

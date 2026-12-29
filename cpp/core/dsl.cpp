@@ -1,4 +1,5 @@
 #include "dsl.hpp"
+#include <mktpack/core.hpp>
 #include "dsl_xid.hpp"
 #include <algorithm>
 #include <utility>
@@ -266,6 +267,10 @@ public:
 }
 
 Scope parse(std::string_view source) {
-    return Parser(source).scope();
+    const auto first = source.substr(0, source.find_first_of("\r\n"));
+    if (first == Encoding::edition) return Parser(source.substr(first.size())).scope();
+    if (first.starts_with("edition!(") && first.ends_with(')'))
+        throw ParseError({}, "不支持的 DSL 版本 " + std::string(first) + "，请升级 mktpack");
+    throw ParseError({}, std::string("DSL 第一行必须是 ") + Encoding::edition);
 }
 }

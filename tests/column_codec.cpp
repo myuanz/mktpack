@@ -68,7 +68,7 @@ Values residuals(const Bytes& bytes, const std::string& name = "x") {
 
 void paths() {
     const auto t = sample({10, 14, 24, 38, 58});
-    Encoding options{R"(
+    Encoding options{R"(edition!(2026)
         second(x) {
             v = x - x'
             r = minimize!(v - v', @k - x, v, v)
@@ -103,10 +103,10 @@ void paths() {
     expect(residuals(duplicate) == Values{4, 10, 14, 20}, "一阶差分残差");
     options.columns["x"].candidates = {4};
     reject([&] { encode(t, options); });
-    reject([&] { encode(t, {"x { return x - @missing }"}); });
-    reject([&] { encode(t, {"x { return x * 2 }"}); });
-    reject([&] { encode(t, {"x { return constant(x) }"}); });
-    options = {"x { return adaptive(x, x - @missing) }"};
+    reject([&] { encode(t, {"edition!(2026)\nx { return x - @missing }"}); });
+    reject([&] { encode(t, {"edition!(2026)\nx { return x * 2 }"}); });
+    reject([&] { encode(t, {"edition!(2026)\nx { return constant(x) }"}); });
+    options = {"edition!(2026)\nx { return adaptive(x, x - @missing) }"};
     options.columns["x"].candidates = {1};
     auto adaptive = encode(t, options);
     expect(residuals(adaptive) == Values{4, 10, 14, 20}, "数值编号受物理排列干扰");
@@ -121,7 +121,7 @@ void program_bindings() {
     t.schema["x"] = {{"type", "real"}, {"scale", 2}};
     t.columns["p"] = {2, -5, 9};
     t.schema["p"] = {{"type", "real"}, {"scale", 1}};
-    Encoding options{"x { return x - p * @k }"};
+    Encoding options{"edition!(2026)\nx { return x - p * @k }"};
     auto check = [&](int scale, int k, Values expected) {
         t.schema["p"]["scale"] = scale;
         options.columns["x"].parameters["k"] = k;
@@ -145,7 +145,7 @@ void program_bindings() {
     expect(decode(first).columns.at("x") == t.columns.at("x"), "失败的绑定不得影响前一数据块");
 
     auto prices = sample({3, 10, 25, 44});
-    Encoding choices{"x {return minimize!(x,x-1,x-2,x-3,x-4,x-5,x-6,x-7,x-8,x-9,x-10)}"};
+    Encoding choices{"edition!(2026)\nx {return minimize!(x,x-1,x-2,x-3,x-4,x-5,x-6,x-7,x-8,x-9,x-10)}"};
     for (size_t branch = 0; branch < 11; ++branch) {
         choices.columns["x"].candidates = {branch};
         const auto encoded = encode(prices, choices);
@@ -157,23 +157,23 @@ void program_bindings() {
 void boundaries() {
     for (Values values : {Values{}, Values{7}, Values{7, 8}}) {
         auto t = sample(values);
-        auto bytes = encode(t, {"x { return x - x''' }"});
+        auto bytes = encode(t, {"edition!(2026)\nx { return x - x''' }"});
         const auto d = column(info(bytes));
         expect(d.at("initial") == values && d.at("size") == 0, "短块初值错误");
         expect(decode(bytes).columns == t.columns, "短块往返");
         t = sample(Values(values.size(), 7));
-        bytes = encode(t, {"x { return adaptive(x, x - @unused) }"});
+        bytes = encode(t, {"edition!(2026)\nx { return adaptive(x, x - @unused) }"});
         const auto constant = column(info(bytes));
         expect(constant.at("layout") == "integer" && constant.at("nonzero") == 0 && constant.at("size") == 0 &&
                !constant.contains("mode") && constant.at("initial").size() == (values.empty() ? 0 : 1), "常量初值");
         expect(decode(bytes).columns == t.columns, "常量往返");
     }
     auto t = sample({INT64_MIN, 0, INT64_MIN, 0});
-    auto bytes = encode(t, {"x { return gcd(x) }"});
+    auto bytes = encode(t, {"edition!(2026)\nx { return gcd(x) }"});
     expect(column(info(bytes)).at("factor") == (uint64_t(1) << 63) && decode(bytes).columns == t.columns,
            "宽公因数");
     t = sample({INT64_MIN, INT64_MIN, INT64_MAX, INT64_MAX, 0, 0});
-    bytes = encode(t, {"x { return sparse(zigzag(x-x')) }"});
+    bytes = encode(t, {"edition!(2026)\nx { return sparse(zigzag(x-x')) }"});
     const auto d = column(info(bytes));
     expect(d.at("initial") == Values{INT64_MIN} && d.at("nonzero") == 2, "稀疏变化布局");
     expect(decode(bytes).columns == t.columns, "稀疏变化模加减");
@@ -184,7 +184,7 @@ void boundaries() {
 
 void estimates() {
     auto estimate = [](const Table& t, const std::string& ratio, int64_t expected) {
-        Encoding e{"x { @k=median(round(" + ratio + ")) return x-@k }"};
+        Encoding e{"edition!(2026)\nx { @k=median(round(" + ratio + ")) return x-@k }"};
         auto bytes = encode(t, e);
         auto d = column(info(bytes));
         if (d.at("parameters") != Json{{"k", expected}} || !d.at("initial").empty())
@@ -235,7 +235,7 @@ void estimates() {
            decode(bytes).schema.at("x").at("prediction").at("multiplier") == 9, "显式乘数优先且仅保存一次");
 
     t = sample({2, 3, 4});
-    Encoding nested{R"(
+    Encoding nested{R"(edition!(2026)
         f(a) { @k=median(round(a/@base)) return @k }
         x { @j=median(round(x/1)) return x-f(@j)-f(12) }
     )"};
@@ -244,7 +244,7 @@ void estimates() {
     expect(column(info(bytes)).at("parameters") == Json{{"k", 2}, {"k#2", 6}} &&
            residuals(bytes) == Values{-6, -5, -4} && decode(bytes).columns == t.columns,
            "同名参数独立估计，仅保存恢复所需的值");
-    nested.program = R"(
+    nested.program = R"(edition!(2026)
         first() { @k=2 return @k }
         second() { @k=median(round(x/1)) return @k }
         x { b=second() return x-first()-b }
@@ -252,19 +252,19 @@ void estimates() {
     bytes = encode(t, nested);
     expect(column(info(bytes)).at("parameters") == Json{{"k#2", 3}} && decode(bytes).columns == t.columns,
            "同名参数依据所选路径编号，默认常量占位");
-    nested.program = "x { @k=median(round(x/minimize!(@missing,1))) return x-@k }";
+    nested.program = "edition!(2026)\nx { @k=median(round(x/minimize!(@missing,1))) return x-@k }";
     bytes = encode(t, nested);
     d = column(info(bytes));
     expect(d.at("parameters") == Json{{"k", 3}} && !d.contains("candidates") && decode(bytes).columns == t.columns,
            "估计式内部的候选仅影响参数值");
     expect(decode(bytes).encoding->columns.empty(), "存在可用的估计分支时不要固定结果");
-    nested.program = "x { @k=median(round(x/@absent)) @l=7 return x-@k-@l }";
+    nested.program = "edition!(2026)\nx { @k=median(round(x/@absent)) @l=7 return x-@k-@l }";
     nested.columns["x"].parameters = {{"k", -5}, {"l", 3}};
     bytes = encode(t, nested);
     expect(residuals(bytes) == Values{4, 5, 6} && decode(bytes).columns == t.columns, "显式参数优先，跳过估计式");
     expect(encode(decode(bytes)) == bytes, "重写时保留缺少估计输入的绑定和常量覆盖值");
     nested.columns.clear();
-    nested.program = "x { @k=median(round(x/@absent)) return adaptive(x,x-@k) }";
+    nested.program = "edition!(2026)\nx { @k=median(round(x/@absent)) return adaptive(x,x-@k) }";
     bytes = encode(sample({3, 3}), nested);
     d = column(info(bytes));
     expect(d.at("candidates") == Json::array({1}) && d.at("layouts") == Json::array({0}) &&
@@ -274,19 +274,19 @@ void estimates() {
 
 void selection() {
     auto t = sample({5, 9, 1, 7});
-    Encoding e{"x { return minimize!(x*x,x-@missing,x,x-x') }"};
+    Encoding e{"edition!(2026)\nx { return minimize!(x*x,x-@missing,x,x-x') }"};
     e.budget = SearchBudget::Fast;
     auto bytes = encode(t, e);
     expect(column(info(bytes)).at("candidates") == Json::array({2}) && decode(bytes).columns == t.columns,
            "fast 应采用首个可行分支");
-    e.program = "x { return minimize!(x*x,x-@missing,x,x) }";
+    e.program = "edition!(2026)\nx { return minimize!(x*x,x-@missing,x,x) }";
     for (auto budget : {SearchBudget::Fast, SearchBudget::Balanced, SearchBudget::Exhaustive}) {
         e.budget = budget;
         bytes = encode(t, e);
         expect(column(info(bytes)).at("candidates") == Json::array({2}) && decode(bytes).columns == t.columns,
                "跳过不可行候选，同价保留源码在前者");
     }
-    e.program = "x { z=zigzag(x) return zstd(minimize!(byteplane(z),byteplane(z),bitplane(z))) }";
+    e.program = "edition!(2026)\nx { z=zigzag(x) return zstd(minimize!(byteplane(z),byteplane(z),bitplane(z))) }";
     e.budget = SearchBudget::Fast;
     bytes = encode(t, e);
     auto bit = detail::pack({10, 18, 2, 14}, 0, SearchBudget::Fast);
@@ -294,7 +294,7 @@ void selection() {
     expect(column(info(bytes)).at("layouts") == Json::array({byte.payload.size() <= bit.payload.size() ? 0 : 2}) &&
            decode(bytes).columns == t.columns, "物理排列按压缩体积选择，保留重复编号");
 
-    e = {"x { return minimize!(x-@offset,x) }"};
+    e = {"edition!(2026)\nx { return minimize!(x-@offset,x) }"};
     e.columns["x"].parameters["offset"] = 10000;
     for (auto& value : t.columns["x"]) value += 10000;
     auto fixed = [&](size_t index) {
@@ -330,7 +330,7 @@ void packing_budgets() {
 }
 
 void shared_layouts() {
-    Encoding e{"x { b=zigzag(x) return zstd(minimize!(byteplane(b),sparse(b),bitplane(b),sparse(b))) }"};
+    Encoding e{"edition!(2026)\nx { b=zigzag(x) return zstd(minimize!(byteplane(b),sparse(b),bitplane(b),sparse(b))) }"};
     for (size_t step : {1, 3, 4, 37}) {
         auto t = sample(Values(257));
         auto& x = t.columns["x"];
@@ -359,7 +359,7 @@ void shared_layouts() {
             expect(residuals(bytes) == x && decode(bytes).columns == t.columns, "共享排列残差和原值往返");
         }
         if (step == 3) {
-            Encoding search{"x { b=zigzag(minimize!(x,x)) return minimize!(byteplane(b),sparse(b),bitplane(b)) }"};
+            Encoding search{"edition!(2026)\nx { b=zigzag(minimize!(x,x)) return minimize!(byteplane(b),sparse(b),bitplane(b)) }"};
             auto layout = [&] { return column(info(encode(t, search))).at("layouts").at(0).get<size_t>(); };
             expect(layout() != 1, "多公式搜索按打包长度估价跳过稀疏流");
             search.columns["x"].candidates = {0};
@@ -376,7 +376,7 @@ void long_blocks() {
         auto t = sample(Values(rows));
         auto& x = t.columns["x"];
         for (size_t i = 0; i < rows; ++i) x[i] = i * 7 + 1;
-        auto bytes = encode(t, {"x {return adaptive(x, x-x''-14)}"});
+        auto bytes = encode(t, {"edition!(2026)\nx {return adaptive(x, x-x''-14)}"});
         expect(decode(bytes).columns == t.columns, "分段样本跨过块首初值或段宽边界");
     }
     constexpr size_t rows = 4096;
@@ -396,7 +396,7 @@ void long_blocks() {
         p[i - 1] = x[i] - (i % 1280 < 256 ? 0 : 1 + (seed >> 29));
         q[i - 1] = i % 1280 ? x[i] : 0;
     }
-    Encoding e{"x { return minimize!(x-q',x-p',x) }"};
+    Encoding e{"edition!(2026)\nx { return minimize!(x-q',x-p',x) }"};
     auto verify = [&](size_t index) {
         const auto bytes = encode(t, e);
         expect(column(info(bytes)).at("candidates") == Json::array({index}), "长块候选错误");
@@ -407,7 +407,7 @@ void long_blocks() {
     verify(0);
     e.budget = SearchBudget::Fast;
     verify(0);
-    e = {"x { return adaptive(x,x-p'-(w*w*w)/3) }"};
+    e = {"edition!(2026)\nx { return adaptive(x,x-p'-(w*w*w)/3) }"};
     const auto full = encode(t, e);
     const auto desc = column(info(full));
     expect(desc.at("candidates") == Json::array({0}) && !desc.contains("nonzero") &&
@@ -415,7 +415,7 @@ void long_blocks() {
     const auto residual = residuals(full);
     for (size_t i = 1; i < rows; ++i)
         expect(residual[i - 1] == x[i] - p[i - 1], "样本残差全零时，全块须重新计算残差");
-    e.program = "x { return minimize!(x,x-p'-(w*w*w)/3,x-q') }";
+    e.program = "edition!(2026)\nx { return minimize!(x,x-p'-(w*w*w)/3,x-q') }";
     verify(1);
     t.columns["w"][512] = INT64_MAX;
     verify(2);
@@ -428,7 +428,7 @@ void long_blocks() {
         if (i >= 2) x[i] = x[i - 2] + y[i];
         t.columns["w"][i] = 7 * q[i] + 1;
     }
-    e = {R"(
+    e = {R"(edition!(2026)
         predicted = @k * minimize!(p,q) + 1
         x { return minimize!(x-x''-predicted, x) }
         y { return y-predicted }
@@ -450,7 +450,7 @@ void sparse_layouts() {
     auto t = sample(Values(2049));
     auto& x = t.columns["x"];
     for (size_t i = 0; i < x.size(); ++i) x[i] = 1000003 * (i / 32); // 差分 2048 项中恰好 64 项非零
-    Encoding e{"x { return minimize!(zstd(sparse(zigzag(x-x'))),zstd(bitplane(zigzag(x)))) }"};
+    Encoding e{"edition!(2026)\nx { return minimize!(zstd(sparse(zigzag(x-x'))),zstd(bitplane(zigzag(x)))) }"};
     auto verify = [&](SearchBudget budget, size_t layout) {
         e.budget = budget;
         auto bytes = encode(t, e);
@@ -467,7 +467,7 @@ void sparse_layouts() {
     // 稀疏分支有更短的载荷，但密集分支连同描述更短。
     t = sample(Values(33, 10000));
     t.columns["x"].back() = 10001;
-    e.program = "x { return minimize!(zstd(sparse(zigzag(x-x'))),zstd(bitplane(zigzag(x-10000)))) }";
+    e.program = "edition!(2026)\nx { return minimize!(zstd(sparse(zigzag(x-x'))),zstd(bitplane(zigzag(x-10000)))) }";
     auto forced = [&](size_t index) {
         auto choice = e;
         choice.columns["x"].layouts = {index};
@@ -480,16 +480,16 @@ void sparse_layouts() {
     verify(SearchBudget::Fast, 1);
     verify(SearchBudget::Balanced, 1);
     verify(SearchBudget::Exhaustive, 1);
-    e.program = "x { return minimize!(byteplane(zigzag(x-@missing)),sparse(zigzag(x-x'))) }";
+    e.program = "edition!(2026)\nx { return minimize!(byteplane(zigzag(x-@missing)),sparse(zigzag(x-x'))) }";
     t = sample({1, 2, 3});
     verify(SearchBudget::Fast, 1);
     verify(SearchBudget::Balanced, 1);
     verify(SearchBudget::Exhaustive, 1);
-    e.program = "x { return minimize!(sparse(zigzag(x-x')),sparse(zigzag(x-x'))) }";
+    e.program = "edition!(2026)\nx { return minimize!(sparse(zigzag(x-x')),sparse(zigzag(x-x'))) }";
     t = sample({3, 3});
     verify(SearchBudget::Exhaustive, 0);
 
-    e.program = "x { return sparse(zigzag(x-x')) }";
+    e.program = "edition!(2026)\nx { return sparse(zigzag(x-x')) }";
     t = sample(Values(1500));
     for (size_t i = 0; i < 1500; ++i) t.columns["x"][i] = i;
     for (auto budget : {SearchBudget::Fast, SearchBudget::Balanced, SearchBudget::Exhaustive}) {
@@ -500,13 +500,13 @@ void sparse_layouts() {
                "唯一稀疏排列不受密度和预算影响");
     }
     t = sample({2, 4});
-    e.program = "x { b=zigzag(x-x'') return minimize!(byteplane(b),sparse(b)) }";
+    e.program = "edition!(2026)\nx { b=zigzag(x-x'') return minimize!(byteplane(b),sparse(b)) }";
     verify(SearchBudget::Balanced, 0);
 }
 
 void sparse_residuals() {
     auto t = sample({INT64_MIN, 0, 0, INT64_MIN});
-    const auto direct = encode(t, {"x { return sparse(zigzag(gcd(x))) }"});
+    const auto direct = encode(t, {"edition!(2026)\nx { return sparse(zigzag(gcd(x))) }"});
     const auto d = column(info(direct));
     expect(d.at("initial").empty() && d.at("nonzero") == 2 && d.at("factor") == (uint64_t(1) << 63) &&
            decode(direct).columns == t.columns, "首尾残差非零和宽公因数");
@@ -515,7 +515,7 @@ void sparse_residuals() {
            "首项行距为一，公因数只作用于残差");
 
     t = sample({9, 13, 18, 23, 28, 34});
-    const auto second = encode(t, {"x { v=x-x' return zstd(sparse(zigzag(v-v'))) }"});
+    const auto second = encode(t, {"edition!(2026)\nx { v=x-x' return zstd(sparse(zigzag(v-v'))) }"});
     const auto diff = column(info(second));
     expect(diff.at("initial") == Values{9, 13} && diff.at("nonzero") == 2 &&
            decode(second).columns == t.columns, "二阶差分在初值后从一计数");
@@ -525,7 +525,7 @@ void sparse_residuals() {
     auto& x = t.columns["x"];
     auto& p = t.columns["p"];
     for (size_t i = 0; i < x.size(); ++i) p.push_back(x[i] = i * 11);
-    Encoding e{"x { b=zigzag(x-p) return zstd(minimize!(byteplane(b),sparse(b),bitplane(b),sparse(b))) }"};
+    Encoding e{"edition!(2026)\nx { b=zigzag(x-p) return zstd(minimize!(byteplane(b),sparse(b),bitplane(b),sparse(b))) }"};
     auto check_prediction = [&](size_t count) {
         const auto bytes = encode(t, e);
         const auto desc = column(info(bytes));
@@ -537,7 +537,7 @@ void sparse_residuals() {
     x.front() -= 8;
     x.back() += 203;
     check_prediction(2);
-    e.program = "x { return adaptive(x,x-p) }";
+    e.program = "edition!(2026)\nx { return adaptive(x,x-p) }";
     for (auto budget : {SearchBudget::Fast, SearchBudget::Balanced, SearchBudget::Exhaustive}) {
         e.budget = budget;
         const auto bytes = encode(t, e);
@@ -556,7 +556,7 @@ void sparse_constants() {
     auto t = sample(Values(1500, 9));
     t.columns["p"] = t.columns["time"];
     t.schema["p"] = {{"type", "integer"}};
-    Encoding e{R"(
+    Encoding e{R"(edition!(2026)
         x {
             @k=median(round(x/@absent))
             b=zigzag(gcd(minimize!(x-p*@k,x-p,x-x',x-x')))
@@ -592,7 +592,7 @@ void sparse_constants() {
     expect(d.at("layouts") == Json::array({0}) && d.at("candidates") == Json::array({3}) &&
            !d.contains("nonzero") && d.at("mode") == 1 && decode(bytes).columns == t.columns,
            "常量显式指定字节排列");
-    e.program = "x { @k=median(round(x/minimize!(@absent,3))) return adaptive(x,x-@k) }";
+    e.program = "edition!(2026)\nx { @k=median(round(x/minimize!(@absent,3))) return adaptive(x,x-@k) }";
     fixed.candidates = {0, 1};
     fixed.layouts = {0};
     bytes = encode(t, e);
@@ -643,7 +643,7 @@ void prediction_overflow() {
            d.at("initial") == Values{3} && residuals(bytes) == Values{1, 1}, "默认预测溢出改写差分");
     const auto restored = decode(bytes);
     expect(restored.columns == t.columns && restored.schema.at("x") == t.schema.at("x"), "默认预测溢出往返");
-    fast.program = "x { return adaptive(x, x-x'-trunc(p*(v-v')*10,2)) }";
+    fast.program = "edition!(2026)\nx { return adaptive(x, x-x'-trunc(p*(v-v')*10,2)) }";
     const auto custom = encode(t, fast);
     expect(column(info(custom)).at("candidates") == Json::array({1}) && decode(custom).columns == t.columns,
            "显式策略预测溢出改写差分");
@@ -658,8 +658,8 @@ void schema_cases() {
     t.schema["volume"] = {{"type", "real"}, {"scale", 3}};
     t.columns["y"] = {10, 10, 10, 10, 10};
     t.schema["y"] = {{"type", "real"}, {"scale", 6}};
-    auto bytes = encode(t, {"y { return y - x }"});
-    expect(t.columns.at("x")[1] == 3334000 && bytes == encode(Table(t), {"y { return y - x }"}),
+    auto bytes = encode(t, {"edition!(2026)\ny { return y - x }"});
+    expect(t.columns.at("x")[1] == 3334000 && bytes == encode(Table(t), {"edition!(2026)\ny { return y - x }"}),
            "只读输入被量化或与可改写输入不一致");
     expect(residuals(bytes, "y") == Values{10, -332990, -323, -990, -999990}, "预测须使用实际量化值");
     const auto restored = decode(bytes);
@@ -675,13 +675,13 @@ void schema_cases() {
     }
     t.columns["low"].front() = 11;
     reject([&] { encode(t); });
-    reject([&] { encode(t, {"low { return low }"}); });
-    expect(decode(encode(t, {"high {return high} low {return low}"})).columns == t.columns, "显式上下界");
+    reject([&] { encode(t, {"edition!(2026)\nlow { return low }"}); });
+    expect(decode(encode(t, {"edition!(2026)\nhigh {return high} low {return low}"})).columns == t.columns, "显式上下界");
     t = sample({1, 2, 3});
     t.columns["amount"] = {0, 20, 50};
     t.schema["amount"] = {{"type", "integer"}, {"prediction", {
         {"kind", "trade_value"}, {"price", "x"}, {"volume", "x"}, {"multiplier", 10}}}};
-    Encoding override{"amount { return amount - x * @multiplier }"};
+    Encoding override{"edition!(2026)\namount { return amount - x * @multiplier }"};
     override.columns["amount"].parameters["multiplier"] = 9;
     const auto block = encode(t, override);
     expect(residuals(block, "amount") == Values{-9, 2, 23} &&
@@ -730,7 +730,7 @@ Bytes plain_header(Json header, std::span<const uint8_t> payload) {
 }
 
 void rewrite_programs() {
-    Encoding estimate{"x { @k=median(round(x/1)) return x-@k }"};
+    Encoding estimate{"edition!(2026)\nx { @k=median(round(x/1)) return x-@k }"};
     auto a = decode(encode(sample({2, 2}), estimate));
     auto b = decode(encode(sample({7, 8, 9}), estimate));
     auto bytes = encode(merge({a, b}));
@@ -739,7 +739,7 @@ void rewrite_programs() {
            column(header).at("parameters").at("k") == 7, "合并后应按整块重估参数");
     expect(decode(bytes).columns.at("x") == Values{2, 2, 7, 8, 9}, "重复时间应保留原顺序");
 
-    Encoding fixed{"x { return minimize!(x-@offset,x) }"};
+    Encoding fixed{"edition!(2026)\nx { return minimize!(x-@offset,x) }"};
     fixed.columns["x"].candidates = {1};
     auto first = decode(encode(sample({10, 10}), fixed));
     fixed.columns["x"].candidates = {0};
@@ -767,7 +767,7 @@ void rewrite_programs() {
     t.columns["open"] = t.columns["close"] = t.columns["high"] = {10, 20};
     t.columns["low"] = {11, 21};
     for (auto name : {"open", "close", "high", "low"}) t.schema[name] = {{"type", "integer"}};
-    Encoding raw{"high {return high} low {return low}"};
+    Encoding raw{"edition!(2026)\nhigh {return high} low {return low}"};
     const auto restored = decode(encode(t, raw));
     expect(decode(encode(restored)).columns == t.columns, "重写应保留越界行情");
     expect(decode(encode(merge({restored, restored}))).columns.at("low") == Values{11, 21, 11, 21},
@@ -803,7 +803,7 @@ void shared_programs() {
     create("base", true);
     create("delta", true);
     create("files", false);
-    Encoding a{"x { return adaptive(x,x-1) }"};
+    Encoding a{"edition!(2026)\nx { return adaptive(x,x-1) }"};
     auto first = sample({5, 5, 5, 5});
     first.metadata = {{"note", "源文件已修订"}};
     auto second = sample({4, 1, 6, 8});
@@ -814,7 +814,7 @@ void shared_programs() {
     auto third = sample({-2, 4, 6, 8, 10, 11, 23, 55});
     third.columns["time"] = {4, 4, 5, 5, 6, 6, 7, 7};
     third.metadata = {{"other", {{"symbols", {"X", "Y"}}}}};
-    Encoding b{"x { return x-x'''-@bias }"};
+    Encoding b{"edition!(2026)\nx { return x-x'''-@bias }"};
     b.columns["x"].parameters["bias"] = -7;
     const auto z = append("delta", 3, third, b);
     // 两库的程序和元数据编号均从 1 起，内容不同。
@@ -888,7 +888,7 @@ void compact_header() {
     reject([&] { info(with_header(old, {})); });
 
     const auto t = sample({-6, 9, 2, 0});
-    const auto bytes = encode(t, {"x {return x-x'}"});
+    const auto bytes = encode(t, {"edition!(2026)\nx {return x-x'}"});
     auto [compact, offset] = detail::header(bytes);
     const auto named = info(bytes);
     const auto& d = column(named);
@@ -902,6 +902,11 @@ void compact_header() {
     const auto length = ZSTD_compress(frame.data(), frame.size(), raw.data(), raw.size(), 3);
     expect(!ZSTD_isError(length) && length == offset - 12 &&
            std::memcmp(bytes.data() + 12, frame.data(), length) == 0, "新写头部应使用无字典 Zstd 3");
+    for (auto key : {"source", "defaults"}) {
+        auto invalid = named;
+        invalid["program"][key] = "x {return x}";
+        reject([&] { decode(plain_header(invalid, std::span(bytes).subspan(offset))); });
+    }
     auto plain = plain_header(named, std::span(bytes).subspan(offset));
     expect(info(plain) == named && decode(plain).columns == t.columns, "明文 JSON 头部");
     auto decimal = named;
@@ -927,7 +932,7 @@ void projection() {
     t.columns["q2"] = {19, 7, 20, 0, 32, 22, 33, 0};
     t.columns["z"] = {1, 2, 1, 2, 1, 2, 1, 2};
     for (auto name : {"a", "p1", "p2", "q1", "q2", "z"}) t.schema[name] = {{"type", "integer"}};
-    Encoding options{R"(
+    Encoding options{R"(edition!(2026)
         prices = [p1, p2]
         sizes = [q1, q2]
         mid = trunc((p1+p2)/2, 0)
@@ -989,7 +994,7 @@ void projection() {
     auto short_block = sample({11, 12});
     short_block.columns["z"] = {1, 2};
     short_block.schema["z"] = {{"type", "integer"}};
-    bytes = encode(short_block, {"x {return x - z - z''} z {return z}"});
+    bytes = encode(short_block, {"edition!(2026)\nx {return x - z - z''} z {return z}"});
     bytes[bytes.size() - column(info(bytes), "z").at("size").get<size_t>()] ^= 0xff;
     reject([&] { decode(bytes); });
     expect(decode(bytes, {"x"}).columns == Columns{{"x", {11, 12}}}, "纯初值列不需要同行和历史依赖");
@@ -1000,7 +1005,7 @@ void projection_scratch() {
     t.schema["p"] = {{"type", "integer"}};
     for (auto p : {Values{8, 7, 6, 5, 4, 3}, Values{2, 3, 2, 3, 4, 3}}) {
         t.columns["p"] = p;
-        const auto bytes = encode(t, {"x {return x-p} p {return sparse(zigzag(p-p''))}"});
+        const auto bytes = encode(t, {"edition!(2026)\nx {return x-p} p {return sparse(zigzag(p-p''))}"});
         expect(decode(bytes, {"x"}).columns.at("x") == t.columns.at("x"), "稀疏依赖残留上一块的值");
     }
 }
@@ -1011,7 +1016,7 @@ void output_buffers() {
     auto out = storage::init_mkp_output(t.schema, {"x", "time", "p", "x"}, 6);
     for (auto p : {Values{33, 99, 31, 90}, t.columns.at("x")}) {
         t.columns["p"] = p;
-        const auto bytes = encode(t, {"x {return sparse(zigzag(x-p))}"});
+        const auto bytes = encode(t, {"edition!(2026)\nx {return sparse(zigzag(x-p))}"});
         reject([&] { out.read_block(bytes, nullptr, 3, 1); });
         out.read_block(bytes, nullptr, 4, 1);
         for (size_t i = 0; i < out.result.names.size(); ++i) {
@@ -1027,7 +1032,7 @@ void output_buffers() {
 }
 
 void invalid_block() {
-    Encoding encoding{"x { return adaptive(x, x-x') }"};
+    Encoding encoding{"edition!(2026)\nx { return adaptive(x, x-x') }"};
     encoding.columns["x"].candidates = {0};
     auto bytes = encode(sample({10, 25, -50}), encoding);
     const auto header = info(bytes);
@@ -1051,7 +1056,7 @@ void invalid_block() {
 
     auto t = sample({2, 2, 3});
     t.columns["time"] = {0, 0, 0};
-    auto sparse = info(encode(t, {"x { return sparse(zigzag(x-x')) }"}));
+    auto sparse = info(encode(t, {"edition!(2026)\nx { return sparse(zigzag(x-x')) }"}));
     auto& desc = sparse["columns"][1];
     for (auto pairs : {detail::U{0, 2}, detail::U{3, 2}, detail::U{2, 0}}) {
         auto packed = detail::pack(pairs);
@@ -1275,7 +1280,7 @@ int main(int argc, char**) {
     legacy_ohlc();
     mixed_files();
     const auto t = file_sample();
-    Encoding encoding{R"(
+    Encoding encoding{R"(edition!(2026)
         x { @k = median(round(x / z)) return adaptive(x, x - z*@k) }
         z { return z - x' }
     )"};

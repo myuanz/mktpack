@@ -138,7 +138,7 @@ double measure(F&& f, Rows& output, std::size_t passes) {
 template<Case c>
 void run(std::size_t rows, std::size_t passes, std::size_t trials, I multiplier) {
     auto s=fixture(c,rows,multiplier);
-    auto ir=compile(parse(s.code),s.schema);
+    auto ir=compile(parse("edition!(2026)\n" + std::string(s.code)),s.schema);
     auto plan=NumericPlan(ir,0);
     auto& src=s.data.front();
     const auto start=plan.path().lookback;
