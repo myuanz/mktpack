@@ -33,6 +33,7 @@ enum class Code {
 
 struct Instruction {
     Code code;
+    bool has_fallback = false;
     std::size_t levels = 0;
     auto operator<=>(const Instruction&) const = default;
 };
@@ -106,11 +107,10 @@ class Lowering {
         if (result_scale < input_scale) align(input_scale, result_scale, true);
     }
 
-    void match(const Node& get, std::size_t history) {
+    void match(const Node& get, std::size_t history, bool exact) {
         const auto& index = node(get.args[1]);
         const auto& fallback = node(get.args[2]);
         if ((index.op != Op::Find && index.op != Op::FindNonzero) ||
-            fallback.op != Op::Literal || fallback.literal != 0 ||
             scale(index.args[0]) != scale(index.args[1])) throw Unsupported{};
 
         auto vector = [&](Operand ref, std::size_t& lag) -> const std::vector<Operand>& {
@@ -124,14 +124,22 @@ class Lowering {
         auto key_lag = history, value_lag = history;
         const auto& keys = vector(index.args[0], key_lag);
         const auto& values = vector(get.args[0], value_lag);
-        if (keys.size() != values.size()) throw Unsupported{};
+        const bool has_fallback = fallback.op != Op::Literal || fallback.literal != 0;
+        if (has_fallback) {
+            expression(get.args[2], history, exact);
+            align(fallback.type.scale, get.type.scale, exact);
+        }
         expression(index.args[1], history, true);
         emit(index.op == Op::Find ? Code::Match : Code::MatchNonzero);
-        instructions.back().levels = keys.size();
+        instructions.back().has_fallback = has_fallback;
+        // 键向量多出的档位即使命中也越界，按缺省值处理。
+        instructions.back().levels = std::min(keys.size(), values.size());
         for (std::size_t i = 0; i < keys.size(); ++i) {
             const auto& k = node(keys[i]);
+            if (k.op != Op::Column) throw Unsupported{};
+            if (i >= values.size()) continue;
             const auto& v = node(values[i]);
-            if (k.op != Op::Column || v.op != Op::Column) throw Unsupported{};
+            if (v.op != Op::Column) throw Unsupported{};
             if (args.size() >= 2048) throw Unsupported{};
             args.push_back(column(k.column, key_lag));
             args.push_back(column(v.column, value_lag));
@@ -185,7 +193,7 @@ class Lowering {
                 else operand(child, exact || scale(child) > n.type.scale);
                 break;
             }
-            case Op::Get: match(n, history); break;
+            case Op::Get: match(n, history, exact); break;
             default: throw Unsupported{};
         }
     }
@@ -273,7 +281,7 @@ class Kernel : public Xbyak::CodeGenerator {
         return ptr[rax + r9 * 8];
     }
 
-    void match(const Xbyak::Reg64& key, std::size_t arg, const Instruction& op) {
+    void match(const Xbyak::Reg64& dst, const Xbyak::Reg64& key, std::size_t arg, const Instruction& op) {
         Xbyak::Label miss, end;
         if (op.code == Code::MatchNonzero) {
             test(key, key);
@@ -283,18 +291,19 @@ class Kernel : public Xbyak::CodeGenerator {
             Xbyak::Label next;
             cmp(key, input(arg + 2 * i));
             jne(next);
-            mov(key, input(arg + 2 * i + 1));
+            mov(dst, input(arg + 2 * i + 1));
             jmp(end);
             L(next);
         }
         L(miss);
-        xor_(key, key);
+        if (!op.has_fallback) xor_(dst, dst);
         L(end);
     }
 
-    void match(const Xbyak::Ymm& key, std::size_t arg, const Instruction& op) {
+    void match(const Xbyak::Ymm& dst, const Xbyak::Ymm& key, std::size_t arg, const Instruction& op) {
         // 倒序覆盖，重复价格最终取第一档。
-        vpxor(ymm2, ymm2, ymm2);
+        if (op.has_fallback) vmovdqa(ymm2, dst);
+        else vpxor(ymm2, ymm2, ymm2);
         for (std::size_t i = op.levels; i-- > 0;) {
             vpcmpeqq(ymm3, key, input(arg + 2 * i));
             vpblendvb(ymm2, ymm2, input(arg + 2 * i + 1), ymm3);
@@ -302,8 +311,9 @@ class Kernel : public Xbyak::CodeGenerator {
         if (op.code == Code::MatchNonzero) {
             vpxor(ymm3, ymm3, ymm3);
             vpcmpeqq(ymm3, key, ymm3);
-            vpandn(key, ymm3, ymm2);
-        } else vmovdqa(key, ymm2);
+            if (op.has_fallback) vpblendvb(dst, ymm2, dst, ymm3);
+            else vpandn(dst, ymm3, ymm2);
+        } else vmovdqa(dst, ymm2);
     }
 
     void binary(Code code, const Xbyak::Reg64& a, const Xbyak::Reg64& b) {
@@ -366,6 +376,13 @@ class Kernel : public Xbyak::CodeGenerator {
         Xbyak::Label again;
         L(again);
         std::size_t arg = 0, depth = 0;
+        auto pop_operand = [&] {
+            --depth;
+            if (depth >= slots) {
+                if constexpr (Vector) vmovdqu(reg(depth), spill(depth));
+                else mov(reg(depth), spill(depth));
+            }
+        };
         for (auto op : ops) {
             if (op.code == Code::Load || op.code == Code::Constant) {
                 const auto dst = reg(depth);
@@ -385,8 +402,9 @@ class Kernel : public Xbyak::CodeGenerator {
             switch (op.code) {
                 case Code::Match:
                 case Code::MatchNonzero:
-                    match(top, arg, op);
+                    match(op.has_fallback ? reg(depth - 2) : top, top, arg, op);
                     arg += 2 * op.levels;
+                    if (op.has_fallback) pop_operand();
                     break;
                 case Code::Divide:
                     if constexpr (!Vector) {
@@ -434,11 +452,7 @@ class Kernel : public Xbyak::CodeGenerator {
                     break;
                 default:
                     binary(op.code, reg(depth - 2), top);
-                    --depth;
-                    if (depth >= slots) {
-                        if constexpr (Vector) vmovdqu(reg(depth), spill(depth));
-                        else mov(reg(depth), spill(depth));
-                    }
+                    pop_operand();
                     break;
             }
         }

@@ -134,6 +134,66 @@ void differential(size_t rows, int64_t k, bool reuse = false) {
     }
 }
 
+void book_defaults() {
+    const std::vector<int64_t> keys{0, 11, 0, -7, 22, INT64_MAX, INT64_MIN, 42, 11, 0, -7, 22, -7, 0, 11, INT64_MAX};
+    const auto count = keys.size() - 1;
+    for (auto scale : {4, 18}) {
+        Table t;
+        t.schema["time"] = {{"type", "timestamp"}};
+        for (auto name : {"a", "b", "c", "d", "p", "x", "y"})
+            t.schema[name] = {{"type", "real"}, {"scale", scale}};
+        t.columns["p"] = keys;
+        for (int64_t i = 0; i < int64_t(keys.size()); ++i) {
+            t.columns["time"].push_back(i);
+            t.columns["a"].push_back(11);
+            t.columns["b"].push_back(0);
+            t.columns["c"].push_back(-7);
+            t.columns["d"].push_back(22);
+            t.columns["x"].push_back(i % 2 ? INT64_MIN + i : INT64_MAX - i);
+            t.columns["y"].push_back(scale + i);
+        }
+        const std::string prefix = R"(
+            time {return time} a {return a} b {return b} c {return c} d {return d} p {return p}
+            keys = [a,b,a,c,d]
+            nexts = [y,c,d,p]
+            tick = 1
+        )";
+        auto verify = [&](const std::string& body, bool recursive) {
+            Encoding e{prefix + body};
+            select_backend("interpreter");
+            const auto bytes = encode(t, e);
+            for (auto name : {"jit", "auto"}) {
+                const auto mode = select_backend(name);
+                expect(encode(t, e) == bytes, "换档缺省值编码与解释器不一致");
+                if (mode != Backend::Interpreter)
+                    expect(execution_stats.match_rows == count * (recursive ? 2 : 1), "换档编码未进入 JIT");
+                if (scale == 18) expect(!execution_stats.compilations, "换尺度后未复用编码循环");
+                execution_stats = {};
+                expect(decode(bytes).columns == t.columns, "换档缺省值整表恢复错误");
+                if (scale == 18) expect(!execution_stats.compilations, "换尺度后未复用解码循环");
+                execution_stats = {};
+                expect(decode(bytes, {"x"}).columns == Columns{{"x", t.columns.at("x")}}, "换档投影错误");
+                if (mode == Backend::Interpreter) continue;
+                const auto wide = mode == Backend::Avx2 && !recursive ? count / 4 * 4 : 0;
+                expect(execution_stats.match_rows == count && execution_stats.vector_rows == wide &&
+                       execution_stats.scalar_rows == count - wide, "换档递推、向量或尾部未进入预期循环");
+            }
+        };
+        // 11 重复，0 区分两种查找，22 的匹配下标超过值向量长度。
+        for (std::string prediction : {
+                 "get(nexts',find_nonzero(keys',p),p+tick)",
+                 "get(nexts',find(keys',p),p')",
+                 "get(nexts',find_nonzero(keys',p),a)",
+                 "get(nexts',find(keys',p),-2)",
+                 "p+(a-(b+get(nexts',find(keys',p),p+tick)))"})
+            verify("y {return y} x {return x-(" + prediction + ")}", false);
+        verify(R"(
+            x {return x-get(nexts',find_nonzero(keys',p),p+tick)}
+            y {return y-get([x,y]',find_nonzero([a,c]',x),x-tick)}
+        )", true);
+    }
+}
+
 void arithmetic() {
     auto table = sample(1031, 17);
     table.columns["a"][0] = INT64_MAX;
@@ -146,6 +206,8 @@ void arithmetic() {
         d {return d - a' - round(p)}
         amount {return amount - trunc(p/2,2) - v}
         deep {return deep - b' - a}
+        q1 {return q1 - min(get([v],find_nonzero([p1],p1),a+1),a)}
+        q2 {return q2 - get([v],find([a],a),(a*a*a)/3)}
     )"};
     for (auto budget : {SearchBudget::Fast, SearchBudget::Balanced, SearchBudget::Exhaustive}) {
         encoding.budget = budget;
@@ -281,6 +343,7 @@ void legacy() {
 }
 
 int main() {
+    book_defaults();
     differential(31, 7);
     differential(29, -13, true);
     for (size_t i = 0; i <= 12; ++i) differential(i, 1);
