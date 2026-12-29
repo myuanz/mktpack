@@ -386,3 +386,76 @@ def test_daily_tar_incremental(tmp_path):
     for key, value in [('last_price', 10.25), ('turnover', 410.5), ('open_interest', 205),
                        ('bid_price1', 1), ('bid_volume5', 10), ('ask_price1', 11), ('ask_volume5', 20)]:
         assert table[key].to_pylist() == [value]*2
+
+
+def test_option_products_and_precision(tmp_path):
+    mirror, root = tmp_path/'mirror', tmp_path/'options'
+    day = '2026/11/02'
+    for product in ('IO', 'HO', 'MO', '510500', '159922'):
+        etf = product.isdigit()
+        market = {'510500': 'SSE', '159922': 'SZSE'}.get(product, 'CFFEX')
+        row = tick(market, product+'2612C4000', 1793581200000, '446.52527000000003', 1)
+        row['pre_close_price'] = '1.23456789'
+        if etf:
+            row['etf_option_id'] = '10004497' if market == 'SSE' else '90001291'
+            row['product_id'] = row.pop('instrument_id')
+            path = mirror/'nfs_rq_new/etf_tick/option'/day/f'ETFOPTION_TICK_{market}_{product}_20261102.csv.zip'
+        else:
+            path = mirror/'nfs_rq/tick/option'/day/f'OPTION_TICK_{product}_20261102.csv.zip'
+        archive(path, list(row), [row, dict(row, volume=2)])
+
+    result = cli(root, 'ctp-options', 'import', mirror, '--products', 'io', 'HO', 'MO')
+    assert result['blocks'] == 3 and result['rejected'] == []
+    assert mktpack.meta(root)['port'] == 'ctp-options'
+    table = mktpack.open(root)['tick'].read(symbol='IO2612-C-4000')
+    assert table['volume'].to_pylist() == [1, 2]
+    assert table['last_price'].to_pylist() == [446.52527]*2
+    assert table['pre_close_price'].to_pylist() == [1.23456789]*2
+    result = mktpack.import_ctp_options(root, mirror, products=['510500', '159922'], symbols=['90001291'])
+    assert result['blocks'] == 1
+    result = mktpack.import_ctp_options(root, mirror)
+    assert result['blocks'] == 1 and result['skipped'] == 4
+    assert mktpack.open(root)['tick'].read(symbol='10004497').num_rows == 2
+    assert cli(root, 'ctp-options', 'check')['errors'] == []
+    with pytest.raises(RuntimeError, match='不支持的期权品种'):
+        mktpack.import_ctp_options(root, mirror, products=['IF'])
+
+
+def test_option_rejection_and_retry(tmp_path):
+    mirror, root = tmp_path/'mirror', tmp_path/'options'
+    folder = mirror/'nfs_rq_new/tick/option/2025/10/29'
+    row = tick('CFFEX', 'IO2511-C-4500', 1761719900100, '256', 1)
+    bad = folder/'OPTION_TICK_CFFEX_IO_20251029.csv.zip'
+    archive(bad, list(row), [row])
+    with zipfile.ZipFile(bad) as z:
+        data = z.read(bad.stem)
+    with zipfile.ZipFile(bad, 'w') as z:
+        z.writestr(bad.stem, data+b'broken,line\n')
+    repeated = folder/'OPTION_TICK_CFFEX_HO_20251029.csv.zip'
+    first = dict(row, instrument_id='HO2511-P-2400')
+    second = dict(first, trade_timestamp=1761719901100)
+    archive(repeated, list(row), [dict(first, instrument_id='HO2511-C-2400'), first, second, first, second])
+    good = folder/'OPTION_TICK_CFFEX_MO_20251029.csv.zip'
+    archive(good, list(row), [dict(row, instrument_id='MO2511-C-5200')])
+    result = mktpack.import_ctp_options(root, mirror)
+    assert result['blocks'] == result['rows'] == 1
+    assert {item['product'] for item in result['rejected']} == {'IO', 'HO'}
+    assert mktpack.open(root)['tick'].read()['symbol'].to_pylist() == ['MO2511-C-5200']
+    archive(bad, list(row), [row])
+    archive(repeated, list(row), [first, second])
+    result = mktpack.import_ctp_options(root, mirror)
+    assert result['imported'] == 2 and result['skipped'] == 1 and result['rejected'] == []
+    assert mktpack.open(root)['tick'].read().num_rows == 4
+
+
+def test_etf_replay_with_changed_trading_code(tmp_path):
+    mirror, root = tmp_path/'mirror', tmp_path/'options'
+    path = mirror/'nfs_rq_new/etf_tick/option/2025/11/12/ETFOPTION_TICK_SSE_510500_20251112.csv.zip'
+    row = tick('SSE', '510500C2512M07000', 1762911000000, '0.1234', 1)
+    row['etf_option_id'] = '10004497'
+    row['product_id'] = row.pop('instrument_id')
+    rows = [row, dict(row, trade_timestamp=1762911000500, volume=2)]
+    archive(path, list(row), rows + [dict(r, product_id='510500C2512A06500') for r in rows])
+    result = mktpack.import_ctp_options(root, mirror)
+    assert result['rows'] == 0
+    assert '重复采集' in result['rejected'][0]['reason']

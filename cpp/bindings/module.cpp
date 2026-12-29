@@ -332,29 +332,44 @@ NB_MODULE(_native, module) {
     },nb::arg("target"),nb::arg("url"),nb::kw_only(),
       nb::arg("groups")=nb::none(),nb::arg("symbols")=nb::none(),nb::arg("target_version")="",
       "通过远端 manifest.json 文件地址按版本链流式下载并升级目标数据集。");
-    module.def("import_ctp_ticks", [](const fs::path& root,const fs::path& mirror,
+    auto import_ctp=[](bool option,const fs::path& root,const fs::path& mirror,
                                       std::string start,std::string end,
                                       std::optional<std::vector<std::string>> symbols,
-                                      size_t jobs,size_t readers,std::optional<fs::path> profile) {
+                                      size_t jobs,size_t readers,std::optional<fs::path> profile,
+                                      std::optional<std::vector<std::string>> products) {
         mktpack::ctp_futures::Options options;
         options.root=root;
         options.mirror=mirror;
         options.start=std::move(start);
         options.end=std::move(end);
         if(symbols)options.symbols=std::move(*symbols);
+        if (products) options.products=std::move(*products);
         options.jobs=jobs;
         options.readers=readers;
         if(profile)options.profile=std::move(*profile);
         mktpack::Json result;
         {
             nb::gil_scoped_release release;
-            result=mktpack::ctp_futures::import_ticks(options);
+            result=option?mktpack::ctp_options::import_ticks(options):mktpack::ctp_futures::import_ticks(options);
         }
         return python_value(result);
+    };
+    module.def("import_ctp_ticks", [import_ctp](const fs::path& root,const fs::path& mirror,
+               std::string start,std::string end,std::optional<std::vector<std::string>> symbols,
+               size_t jobs,size_t readers,std::optional<fs::path> profile) {
+        return import_ctp(false,root,mirror,std::move(start),std::move(end),std::move(symbols),jobs,readers,profile,std::nullopt);
     },nb::arg("root"),nb::arg("mirror"),nb::kw_only(),
       nb::arg("start")="",nb::arg("end")="",nb::arg("symbols")=nb::none(),
       nb::arg("jobs")=16,nb::arg("readers")=1,nb::arg("profile")=nb::none(),
       "导入国内期货镜像目录中的完整 CTP tick ZIP。");
+    module.def("import_ctp_options", [import_ctp](const fs::path& root,const fs::path& mirror,
+               std::string start,std::string end,std::optional<std::vector<std::string>> symbols,
+               size_t jobs,size_t readers,std::optional<fs::path> profile,std::optional<std::vector<std::string>> products) {
+        return import_ctp(true,root,mirror,std::move(start),std::move(end),std::move(symbols),jobs,readers,profile,std::move(products));
+    },nb::arg("root"),nb::arg("mirror"),nb::kw_only(),
+      nb::arg("start")="",nb::arg("end")="",nb::arg("symbols")=nb::none(),
+      nb::arg("jobs")=16,nb::arg("readers")=1,nb::arg("profile")=nb::none(),
+      nb::arg("products")=nb::none(),"按品种导入股指和 ETF 期权 Tick。");
     module.def("download_binance", [](const fs::path& root,
                                       std::optional<std::vector<std::string>> symbols,
                                       std::optional<std::vector<std::string>> groups,

@@ -3,6 +3,7 @@
 #include "../storage/database.hpp"
 #include "../storage/store.hpp"
 #include "archive_reader.hpp"
+#include "ctp_options.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -398,7 +399,7 @@ Json schema(const std::vector<Field>& fields,int64_t multiplier) {
     return result;
 }
 
-DecimalInteger decimal(View text) {
+DecimalInteger decimal(View text,bool option) {
     if (text.find_first_of(".eE")!=text.npos) {
         double number;
         auto [end,error]=std::from_chars(text.data(),text.data()+text.size(),number);
@@ -407,7 +408,9 @@ DecimalInteger decimal(View text) {
         char buf[64];
         auto result=std::to_chars(buf,buf+sizeof buf,number,std::chars_format::general);
         if (result.ec!=std::errc{}) throw std::runtime_error("无法转换数值");
-        return decimal_integer(View(buf,result.ptr));
+        auto value=decimal_integer(View(buf,result.ptr));
+        if (option) value=ctp_options::normalize(value);
+        return value;
     }
     return decimal_integer(text);
 }
@@ -442,7 +445,7 @@ struct Values {std::vector<int64_t> data;int scale=0;};
 struct DayBlock {
     Contract contract;
     std::vector<Values> columns;
-    void append(const Row& row,const std::vector<Field>& fields,const std::vector<size_t>& positions,int day,bool daily) {
+    void append(const Row& row,const std::vector<Field>& fields,const std::vector<size_t>& positions,int day,bool daily,bool option) {
         const auto time=row.at(positions[0]);
         columns[0].data.push_back(daily?daily_time(time):integer(time));
         columns[1].data.push_back(day);
@@ -452,7 +455,7 @@ struct DayBlock {
                 col.data.push_back(integer(row.at(positions[i])));
                 continue;
             }
-            const auto n=decimal(row.at(positions[i]));
+            const auto n=decimal(row.at(positions[i]),option);
             if (n.decimals>col.scale) {
                 for (auto& val:col.data) val=rescale(val,col.scale,n.decimals);
                 col.scale=n.decimals;
@@ -481,8 +484,11 @@ struct DayBlock {
     }
 };
 
-struct Source {fs::path path;std::string series;int day;bool daily=false;};
-struct Stats {int64_t imported=0,skipped=0,blocks=0,rows=0;};
+struct Source {fs::path path;std::string series;int day;bool daily=false;std::string product;bool etf=false;};
+struct Stats {
+    int64_t imported=0,skipped=0,blocks=0,rows=0;
+    Json rejected=Json::array();
+};
 
 std::string tick_volume(const std::string& symbol,int period) {
     return (fs::path("tick")/symbol/(std::to_string(period)+".data")).generic_string();
@@ -521,6 +527,7 @@ struct EncodedBlock {
 struct PreparedSource {
     const Source& source;
     std::vector<EncodedBlock> blocks;
+    std::string rejection;
 };
 
 struct ImportPlan {
@@ -568,49 +575,65 @@ class SourceResults {
         return prepared;
     }
 
+    struct InvalidRow:std::runtime_error {using std::runtime_error::runtime_error;};
+
     void prepare_csv(PreparedSource& prepared,port::ArchiveReader& input) {
         const auto& source=prepared.source;
         const auto day=existing.find(source.day);
         const auto* known=day==existing.end()?nullptr:&day->second;
         Header header;std::vector<size_t> positions;
-        size_t exchange=0,instrument=0,uid=0;
+        const bool option=!source.product.empty();
+        size_t exchange=0,instrument=0,uid=0,width=0,line=0;
+        auto selected=[&](const std::string& symbol) {
+            return (wanted.empty() || wanted.contains(symbol)) && (!known || !known->contains(symbol));
+        };
         std::map<std::string,DayBlock,std::less<>> blocks;
         std::map<std::pair<std::string,std::string>,DayBlock*> by_id;
         auto alias=by_id.end();
         CsvInput csv([&](const Row& row){
+            ++line;
             if (header.positions.empty()) {
+                width=row.size();
                 header.set(row);
                 exchange=header.at(source.daily?"Exchange":"exchange_id");
-                instrument=header.at(source.daily?"Symbol":"instrument_id");
+                instrument=header.at(source.daily?"Symbol":source.etf?"etf_option_id":"instrument_id");
                 uid=header.positions.contains("unique_instrument_id")?header.at("unique_instrument_id"):row.size();
                 for (const auto& field:names)
                     positions.push_back(field.name=="trading_day"?0:header.at(source.daily?daily_column(field.name):field.name=="time"?"trade_timestamp":field.name));
                 return;
             }
+            if (option && row.size()!=width)
+                throw InvalidRow("第 "+std::to_string(line)+" 行有 "+std::to_string(row.size())+" 列，预期 "+std::to_string(width));
             const auto exchange_name=row.at(exchange),instrument_name=row.at(instrument);
             if(alias==by_id.end() || alias->first.first!=exchange_name || alias->first.second!=instrument_name) {
                 auto key=std::make_pair(std::string(exchange_name),std::string(instrument_name));
                 alias=by_id.find(key);
                 if (alias==by_id.end()) {
-                    auto item=catalog.resolve(key.first,key.second,uid<row.size()?row[uid]:View{},source.day);
+                    auto item=source.product.empty()
+                        ? catalog.resolve(key.first,key.second,uid<row.size()?row[uid]:View{},source.day)
+                        : Contract{ctp_options::symbol(source.product,key.second)};
                     if (item.name.empty() || item.name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")!=std::string::npos)
                         throw std::runtime_error("无效合约代码："+item.name);
                     auto [it,fresh]=blocks.try_emplace(item.name);
                     if (fresh) {
                         it->second.contract=item;
-                        if ((wanted.empty() || wanted.contains(item.name)) &&
-                            (!known || !known->contains(item.name)))
+                        if (option || selected(item.name))
                             it->second.columns.resize(names.size());
                     }
                     alias=by_id.emplace(std::move(key),&it->second).first;
                 }
             }
-            if (!alias->second->columns.empty()) alias->second->append(row,names,positions,source.day,source.daily);
+            if (!alias->second->columns.empty()) alias->second->append(row,names,positions,source.day,source.daily,option);
         },profile.enabled());
         CsvInput::Stats csv_stats;
         {
             auto timer=profile.scope(Stage::zip_decode);
-            csv_stats=csv.read(input);
+            try {
+                csv_stats=csv.read(input);
+            } catch (const InvalidRow& error) {
+                prepared.rejection=error.what();
+                return;
+            }
         }
         profile.add(Stage::csv_parse_build,std::chrono::nanoseconds(csv_stats.parse_ns));
         profile.count(Counter::csv_rows,csv_stats.lines?csv_stats.lines-1:0);
@@ -623,6 +646,14 @@ class SourceResults {
                 auto timer=profile.scope(Stage::block_finish);
                 table=block.finish(names,source.day);
             }
+            if (option) {
+                if (ctp_options::repeated_batch(table)) {
+                    prepared.rejection=symbol+" 全天行情重复采集";
+                    prepared.blocks.clear();
+                    return;
+                }
+                if (!selected(symbol)) continue;
+            }
             std::vector<uint8_t> scales;
             scales.reserve(names.size());
             for(const auto& field:names)scales.push_back(table.schema.at(field.name).at("scale").get<int>());
@@ -632,6 +663,8 @@ class SourceResults {
             std::vector<uint8_t> bytes;
             {
                 auto timer=profile.scope(Stage::mkp_encode);
+                if (option)
+                    table.encoding=Encoding{source.etf?ctp_options::etf_program:ctp_options::index_program};
                 bytes=encode(std::move(table));
             }
             profile.count(Counter::mkp_bytes,bytes.size());
@@ -749,13 +782,14 @@ class TickWriter {
     const std::vector<Field>& names;
     int64_t group;
     bool complete_sources;
+    std::string prefix;
     Json group_schema;
     std::map<std::string,int64_t> symbol_keys;
 
     int64_t series_id(const std::string& series) {
-        Statement insert(db,"INSERT OR IGNORE INTO __ctp_futures_series__(name) VALUES(?)");
+        Statement insert(db,"INSERT OR IGNORE INTO "+prefix+"series__(name) VALUES(?)");
         insert.text(1,series);insert.next();
-        Statement find(db,"SELECT id FROM __ctp_futures_series__ WHERE name=?");
+        Statement find(db,"SELECT id FROM "+prefix+"series__ WHERE name=?");
         find.text(1,series);find.next();return find.integer(0);
     }
     int64_t symbol_id(const std::string& symbol) {
@@ -801,8 +835,14 @@ class TickWriter {
         group_schema=std::move(next_schema);
     }
     void finish_source(const PreparedSource& prepared) {
+        if (!prepared.rejection.empty()) {
+            const auto& source=prepared.source;
+            stats.rejected.push_back({{"product",source.product},{"day",source.day},
+                                      {"path",utf8_string(source.path)},{"reason",prepared.rejection}});
+            return;
+        }
         if(complete_sources) {
-            Statement file(db,"INSERT INTO __ctp_futures_files__(series_id,period) VALUES(?,?)");
+            Statement file(db,"INSERT INTO "+prefix+"files__(series_id,period) VALUES(?,?)");
             file.integer(1,series_id(prepared.source.series));file.integer(2,prepared.source.day);file.next();
         }
         if(!prepared.blocks.empty()) {++stats.imported;profile.count(Counter::imported_sources);}
@@ -876,8 +916,8 @@ class TickWriter {
         }
     }
 public:
-    TickWriter(Database& database,storage::PayloadStore& payload_store,Profile& profiler,Stats& result,const std::vector<Field>& fields,bool complete)
-        :db(database),store(payload_store),profile(profiler),stats(result),names(fields),group(storage::group_id(db,"tick")),complete_sources(complete) {
+    TickWriter(Database& database,storage::PayloadStore& payload_store,Profile& profiler,Stats& result,const std::vector<Field>& fields,bool complete,const std::string& prefix)
+        :db(database),store(payload_store),profile(profiler),stats(result),names(fields),group(storage::group_id(db,"tick")),complete_sources(complete),prefix(prefix) {
         Json logical={{"symbol",{{"type","string"}}}};
         const auto specs=schema(names,0);
         for (const auto& [name,spec]:specs.items()) {
@@ -894,7 +934,7 @@ public:
         Statement present(db,"SELECT 1 FROM __timefile__ WHERE group_id=? LIMIT 1");
         present.integer(1,group);
         ImportPlan plan{!present.next(),{},{}};
-        Statement needed(db,"SELECT 1 FROM __ctp_futures_files__ f JOIN __ctp_futures_series__ s ON s.id=f.series_id "
+        Statement needed(db,"SELECT 1 FROM "+prefix+"files__ f JOIN "+prefix+"series__ s ON s.id=f.series_id "
                             "WHERE s.name=? AND f.period=?");
         for(const auto& source:files) {
             needed.text(1,source.series);needed.integer(2,source.day);
@@ -1156,15 +1196,24 @@ void compact_volumes(Database& db,Profile& profile,const Catalog& catalog,int to
     }
 }
 
-std::vector<Source> discover(std::vector<Source> files,const std::vector<fs::path>& roots,int start,int end,const std::set<std::string>& products) {
+std::vector<Source> discover(std::vector<Source> files,const std::vector<fs::path>& roots,int start,int end,const std::set<std::string>& products,bool options) {
     for (const auto& root:roots) {
-        const auto dir=root/"tick"/"future";
+        const auto dir=options?root:root/"tick"/"future";
+        const bool etf=dir.parent_path().filename()=="etf_tick";
+        const View prefix=options?(etf?"ETFOPTION_TICK_":"OPTION_TICK_"):"FUTURE_TICK_";
         auto accept=[&](const fs::directory_entry& entry) {
             auto name=entry.path().filename().string();
-            if (!name.starts_with("FUTURE_TICK_") || !name.ends_with(".csv.zip")) return;
+            if (!name.starts_with(prefix) || !name.ends_with(".csv.zip")) return;
             auto pos=name.rfind('_');
-            constexpr View prefix="FUTURE_TICK_";
             auto key=View(name).substr(prefix.size(),pos-prefix.size());
+            if(options) {
+                const auto product=std::string(key.substr(key.rfind('_')+1));
+                if (!ctp_options::supported(product) || (!products.empty() && !products.contains(product))) return;
+                const auto period=date_number(name.substr(pos+1,name.size()-pos-9));
+                if (start<=period && period<end)
+                    files.push_back({entry.path(),root.parent_path().parent_path().filename().string()+"/"+name.substr(0,pos),period,false,product,etf});
+                return;
+            }
             if(key.ends_with("_F"))return;
             if (!products.empty()) {
                 // 旧文件以品种开头，新文件先写交易所；行内再按完整合约名筛选。
@@ -1201,7 +1250,7 @@ std::vector<Source> discover(std::vector<Source> files,const std::vector<fs::pat
 }
 }
 
-static Json import_ticks_impl(const Options& options,Profile& profile) {
+static Json import_ticks_impl(const Options& options,Profile& profile,bool option) {
     if(!options.jobs)throw std::runtime_error("并行任务数必须大于零");
     if(!options.readers)throw std::runtime_error("读取线程数必须大于零");
     const int start=options.start.empty()?0:date_number(options.start);
@@ -1217,7 +1266,16 @@ static Json import_ticks_impl(const Options& options,Profile& profile) {
         const int day=date_number(name.substr(0,8));
         if (start<=day && day<end) daily.push_back({path,"daily",day,true});
     };
-    if (fs::is_regular_file(options.mirror)) add_daily(options.mirror);
+    if (option) {
+        for (const auto& entry:fs::directory_iterator(options.mirror)) {
+            if (!entry.path().filename().string().starts_with("nfs_rq")) continue;
+            for (auto kind:{"tick","etf_tick"}) {
+                const auto dir=entry.path()/kind/"option";
+                if (fs::is_directory(dir)) roots.push_back(dir);
+            }
+        }
+        if (roots.empty()) throw std::runtime_error("找不到期权镜像目录 nfs_rq*/{tick,etf_tick}/option");
+    } else if (fs::is_regular_file(options.mirror)) add_daily(options.mirror);
     else for (const auto& entry:fs::directory_iterator(options.mirror)) {
         add_daily(entry.path());
         const auto& root=entry.path();
@@ -1230,9 +1288,14 @@ static Json import_ticks_impl(const Options& options,Profile& profile) {
     std::set<std::string> symbols;
     for (const auto& symbol:options.symbols) symbols.insert(upper(symbol));
     std::set<std::string> products;
-    for (const auto& symbol:symbols) products.insert(symbol.substr(0,symbol.find_first_of("0123456789")));
+    for (const auto& product:options.products) {
+        auto name=upper(product);
+        if (!option || !ctp_options::supported(name)) throw std::runtime_error("不支持的期权品种："+name);
+        products.insert(name);
+    }
+    if (!option) for (const auto& symbol:symbols) products.insert(symbol.substr(0,symbol.find_first_of("0123456789")));
     std::vector<Source> files;
-    {auto timer=profile.scope(Stage::discover);files=discover(std::move(daily),roots,start,end,products);}
+    {auto timer=profile.scope(Stage::discover);files=discover(std::move(daily),roots,start,end,products,option);}
     std::unique_ptr<Catalog> catalog;
     {auto timer=profile.scope(Stage::catalog);catalog=std::make_unique<Catalog>(roots);}
     fs::create_directories(options.root);
@@ -1242,14 +1305,18 @@ static Json import_ticks_impl(const Options& options,Profile& profile) {
     storage::PayloadStore store(db);
     db.exec("PRAGMA journal_mode=MEMORY;PRAGMA synchronous=OFF;PRAGMA locking_mode=EXCLUSIVE;BEGIN EXCLUSIVE");
     storage::create_index(db);
-    storage::meta_set(db,"port","ctp-futures");
+    const std::string port=option?"ctp-options":"ctp-futures";
+    if (storage::meta_get(db,"port").value_or(port)!=port)
+        throw std::runtime_error("数据集来源与 "+port+" 不符");
+    storage::meta_set(db,"port",port);
+    const std::string prefix=option?"__ctp_options_":"__ctp_futures_";
     storage::ensure_default_version(db);
-    db.exec("CREATE TABLE IF NOT EXISTS __ctp_futures_series__(id INTEGER PRIMARY KEY,name TEXT UNIQUE NOT NULL);"
-            "CREATE TABLE IF NOT EXISTS __ctp_futures_files__(series_id INTEGER,period INTEGER,PRIMARY KEY(series_id,period)) WITHOUT ROWID;"
-            "CREATE INDEX IF NOT EXISTS __ctp_futures_loose__ ON __timefile__(group_id,period,symbol_id) WHERE volume_id IS NULL;");
+    db.exec("CREATE TABLE IF NOT EXISTS "+prefix+"series__(id INTEGER PRIMARY KEY,name TEXT UNIQUE NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS "+prefix+"files__(series_id INTEGER,period INTEGER,PRIMARY KEY(series_id,period)) WITHOUT ROWID;"
+            "CREATE INDEX IF NOT EXISTS "+prefix+"loose__ ON __timefile__(group_id,period,symbol_id) WHERE volume_id IS NULL;");
     Stats stats;
     const auto names=fields();
-    TickWriter writer(db,store,profile,stats,names,symbols.empty());
+    TickWriter writer(db,store,profile,stats,names,symbols.empty(),prefix);
     db.exec("COMMIT");
     const auto date=std::chrono::year_month_day{std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now()+std::chrono::hours(8))};
     const int today=int(date.year())*10000+int(unsigned(date.month()))*100+int(unsigned(date.day()));
@@ -1260,13 +1327,15 @@ static Json import_ticks_impl(const Options& options,Profile& profile) {
         write_import(writer,plan,results,*catalog,today);
     }
     if(!store.packed() && !plan.backfill)compact_volumes(db,profile,*catalog,today);
-    return {{"imported",stats.imported},{"skipped",stats.skipped},{"blocks",stats.blocks},{"rows",stats.rows}};
+    Json result={{"imported",stats.imported},{"skipped",stats.skipped},{"blocks",stats.blocks},{"rows",stats.rows}};
+    if (option) result["rejected"]=std::move(stats.rejected);
+    return result;
 }
 
-Json import_ticks(const Options& options) {
+static Json run_import(const Options& options,bool option) {
     Profile profile(options.profile,options.jobs,options.readers);
     try {
-        auto result=import_ticks_impl(options,profile);
+        auto result=import_ticks_impl(options,profile,option);
         profile.finish("ok");
         return result;
     } catch(const std::exception& error) {
@@ -1274,4 +1343,10 @@ Json import_ticks(const Options& options) {
         throw;
     }
 }
+
+Json import_ticks(const Options& options) {return run_import(options,false);}
+}
+
+namespace mktpack::ctp_options {
+Json import_ticks(const Options& options) {return ctp_futures::run_import(options,true);}
 }

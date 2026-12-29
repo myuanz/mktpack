@@ -1,0 +1,14 @@
+#pragma once
+#include <mktpack/core.hpp>
+#include <mktpack/decimal.hpp>
+#include <string>
+#include <string_view>
+
+namespace mktpack::ctp_options {
+inline constexpr char index_program[]=R"dsl(@INDEX_OPTION_DSL@)dsl";
+inline constexpr char etf_program[]=R"dsl(@ETF_OPTION_DSL@)dsl";
+DecimalInteger normalize(DecimalInteger value);
+bool repeated_batch(const Table& table);
+bool supported(std::string_view product);
+std::string symbol(std::string_view product,std::string_view id);
+}

@@ -99,6 +99,18 @@ def import_ctp_ticks(
     readers: int = 1,
     profile: _Path | None = None,
 ) -> dict[str, Any]: ...
+def import_ctp_options(
+    root: _Path,
+    mirror: _Path,
+    *,
+    start: str = "",
+    end: str = "",
+    symbols: list[str] | None = None,
+    jobs: int = 16,
+    readers: int = 1,
+    profile: _Path | None = None,
+    products: list[str] | None = None,
+) -> dict[str, Any]: ...
 def download_binance(
     root: _Path,
     *,

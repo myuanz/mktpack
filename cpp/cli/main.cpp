@@ -98,14 +98,21 @@ int main(int argc, char** argv) {
     mktpack::ctp_futures::Options ctp_options;
     auto ctp=app.add_subcommand("ctp-futures","国内期货时序数据");
     auto check_ctp=ctp->add_subcommand("check","检查数据集索引与载荷");
+    auto options_port=app.add_subcommand("ctp-options","国内期权时序数据");
+    auto check_options=options_port->add_subcommand("check","检查数据集索引与载荷");
     auto import_ticks=ctp->add_subcommand("import","导入期货 tick 品种 ZIP 或日包");
-    import_ticks->add_option("mirror",ctp_options.mirror,"镜像目录、日包目录或 YYYYMMDD.tar.gz 文件")->required();
-    import_ticks->add_option("--start",ctp_options.start,"起始交易日（含）");
-    import_ticks->add_option("--end",ctp_options.end,"结束交易日（不含）");
-    import_ticks->add_option("--symbols",ctp_options.symbols,"标准合约代码")->expected(-1);
-    import_ticks->add_option("--jobs",ctp_options.jobs,"解压与编码线程数（默认 16）")->check(CLI::PositiveNumber);
-    import_ticks->add_option("--readers",ctp_options.readers,"源包读取线程数（默认 1）")->check(CLI::PositiveNumber);
-    import_ticks->add_option("--profile",ctp_options.profile,"写入分阶段性能记录 JSON");
+    auto import_options=options_port->add_subcommand("import","导入股指及 ETF 期权 tick 品种 ZIP");
+    for (auto* cmd:{import_ticks,import_options}) {
+        cmd->add_option("mirror",ctp_options.mirror,cmd==import_options?"镜像目录":"镜像目录、日包目录或 YYYYMMDD.tar.gz 文件")->required();
+        if (cmd==import_options)
+            cmd->add_option("--products",ctp_options.products,"品种（默认 IO HO MO 510500 159922）")->expected(-1);
+        cmd->add_option("--start",ctp_options.start,"起始交易日（含）");
+        cmd->add_option("--end",ctp_options.end,"结束交易日（不含）");
+        cmd->add_option("--symbols",ctp_options.symbols,"标准合约代码")->expected(-1);
+        cmd->add_option("--jobs",ctp_options.jobs,"解压与编码线程数（默认 16）")->check(CLI::PositiveNumber);
+        cmd->add_option("--readers",ctp_options.readers,"源包读取线程数（默认 1）")->check(CLI::PositiveNumber);
+        cmd->add_option("--profile",ctp_options.profile,"写入分阶段性能记录 JSON");
+    }
     auto packing=app.add_subcommand("package","打包为 SQLite 载荷分卷");
     std::string destination, maximum="8GiB", package_start, package_end;
     mktpack::PackageOptions package_options;
@@ -165,9 +172,10 @@ int main(int argc, char** argv) {
             mktpack::cli::DownloadProgress progress(options.jobs);
             options.progress=[&](const auto& event) { progress.update(event); };
             mktpack::binance::download(options);
-        } else if (*import_ticks) {
+        } else if (*import_ticks || *import_options) {
             ctp_options.root=root;
-            std::cout<<mktpack::ctp_futures::import_ticks(ctp_options).dump(2)<<"\n";
+            const auto run=*import_options?mktpack::ctp_options::import_ticks:mktpack::ctp_futures::import_ticks;
+            std::cout<<run(ctp_options).dump(2)<<"\n";
         } else if (*packing) {
             package_options.max_file_size=file_size(maximum);
             if (!package_start.empty()) package_options.start=mktpack::binance::timestamp(package_start);
@@ -206,7 +214,7 @@ int main(int argc, char** argv) {
             compact_options.progress=[](const auto& message) { std::cerr<<message<<"\n"; };
             const auto result=mktpack::compact(mktpack::utf8_path(root),compact_options);
             std::cout<<result.dump(2)<<"\n";
-        } else if (*check || *check_ctp) {
+        } else if (*check || *check_ctp || *check_options) {
             auto result=mktpack::check_dataset(root);
             std::cout << result.dump(2) << "\n";
             return result["errors"].empty()?0:1;

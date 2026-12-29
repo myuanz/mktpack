@@ -5,6 +5,7 @@ from ._native import (
     check as check,
     compact as compact,
     download_binance as download_binance,
+    import_ctp_options as import_ctp_options,
     import_ctp_ticks as import_ctp_ticks,
     merge_dataset as merge_dataset,
     merge_remote as merge_remote,
