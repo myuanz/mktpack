@@ -7,6 +7,7 @@
 #endif
 #include "arrow_input.hpp"
 #include "arrow_output.hpp"
+#include "../storage/result.hpp"
 #include <chrono>
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/filesystem.h>
@@ -88,6 +89,9 @@ mktpack::Json json_argument(nb::handle value) {
 }
 
 NB_MODULE(_native, module) {
+    // Windows 卸载 DLL 时已不能等待工作线程退出。
+    if (Py_AtExit(mktpack::storage::shutdown_read_pool) != 0)
+        throw std::runtime_error("无法注册读取线程池清理函数");
     nb::class_<Group>(module,"Group","数据集中的时序数据组。")
         .def(nb::init<fs::path,std::string>(),nb::arg("root"),nb::arg("name"))
         .def_prop_ro("root",[](const Group& group){return group.root.string();},"数据集根目录或索引路径。")

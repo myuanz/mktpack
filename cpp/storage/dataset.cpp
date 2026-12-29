@@ -262,7 +262,6 @@ class ReadPool {
     size_t target_workers_ = 0;
     size_t remaining_ = 0;
     bool stop_ = false;
-    std::atomic_flag busy_ = ATOMIC_FLAG_INIT;
 
     void worker_loop(size_t worker_id) {
         uint64_t seen = 0;
@@ -300,14 +299,12 @@ public:
         cv_work_.notify_all();
         for (auto& w : workers_) w.join();
     }
-    size_t max_threads() const noexcept { return workers_.size() + 1; }
-
-    void run(size_t n_threads, std::function<void()> fn) {
-        if (n_threads <= 1 || workers_.empty() || busy_.test_and_set(std::memory_order_acquire)) {
+    void run(size_t batches, std::function<void()> fn) {
+        if (workers_.empty()) {
             fn();
             return;
         }
-        const size_t helpers = std::min(n_threads - 1, workers_.size());
+        const size_t helpers = std::min(batches - 1, workers_.size());
         {
             std::lock_guard lock(mu_);
             task_ = &fn;
@@ -323,14 +320,11 @@ public:
             task_ = nullptr;
             target_workers_ = 0;
         }
-        busy_.clear(std::memory_order_release);
     }
 };
 
-ReadPool& read_pool() {
-    static ReadPool pool;
-    return pool;
-}
+std::mutex pool_mutex;
+std::optional<ReadPool> read_pool;
 
 struct FileIdentity {
     uint64_t dev, ino, size;
@@ -470,11 +464,20 @@ void for_each_payload(const std::filesystem::path& root, const std::vector<Entry
         }
     };
 
-    auto& pool = read_pool();
-    const size_t n_workers = batches.size() <= 1 ? batches.size() : std::min(batches.size(), pool.max_threads());
-    pool.run(n_workers, worker_fn);
+    // 单批或线程池正忙时由调用线程直接读取。
+    std::unique_lock lock(pool_mutex, std::defer_lock);
+    if (batches.size() == 1 || !lock.try_lock()) worker_fn();
+    else {
+        if (!read_pool) read_pool.emplace();
+        read_pool->run(batches.size(), worker_fn);
+    }
     if (first_err) std::rethrow_exception(first_err);
 }
+}
+
+void storage::shutdown_read_pool() {
+    std::lock_guard lock(pool_mutex);
+    read_pool.reset();
 }
 
 QueryResult file_result(const Table& table) {

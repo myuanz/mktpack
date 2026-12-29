@@ -108,6 +108,21 @@ def source(tmp_path):
     db.close()
 
 
+@pytest.mark.parametrize('group, rows', [('oi', 1), ('kline', 6004)])
+def test_read_process_exits(source, group, rows):
+    root, _ = source
+    script = '''
+import sys
+import mktpack
+
+group = mktpack.open(sys.argv[1])[sys.argv[2]]
+for _ in range(2):
+    table = group.read(symbol="BTCUSDT", columns=["value"])
+    assert table.num_rows == int(sys.argv[3])
+'''
+    subprocess.run([sys.executable, '-c', script, str(root), group, str(rows)], check=True, timeout=30)
+
+
 def payloads(root):
     with sqlite3.connect(root / 'mkt.sqlite') as db:
         rows = db.execute("SELECT g.name||'/'||s.name||'/'||f.period||'.mkp',v.path,f.id FROM __timefile__ f JOIN __group__ g ON g.id=f.group_id JOIN __symbols__ s ON s.id=f.symbol_id JOIN __volumes__ v ON v.id=f.volume_id").fetchall()

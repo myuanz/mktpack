@@ -18,6 +18,7 @@ private:
 };
 
 MkpOutput init_mkp_output(const Json& schema, std::vector<std::string> names, size_t total_rows);
+void shutdown_read_pool();
 QueryResult single_file_result(const Table& table, const Json& schema, std::vector<std::string> names);
 QueryResult sql_result(SqlReader& reader, Database& index, const std::vector<std::string>& symbols,
                        int64_t start, int64_t end, std::vector<std::string> names);
