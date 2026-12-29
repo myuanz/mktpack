@@ -331,7 +331,7 @@ NB_MODULE(_native, module) {
         return python_value(result);
     },nb::arg("target"),nb::arg("url"),nb::kw_only(),
       nb::arg("groups")=nb::none(),nb::arg("symbols")=nb::none(),nb::arg("target_version")="",
-      "通过远端 manifest.json 文件地址按版本链流式下载并升级目标数据集。");
+      "通过远端 ZIP 或 manifest.json 初始化或升级目标数据集。");
     auto import_ctp=[](bool option,const fs::path& root,const fs::path& mirror,
                                       std::string start,std::string end,
                                       std::optional<std::vector<std::string>> symbols,

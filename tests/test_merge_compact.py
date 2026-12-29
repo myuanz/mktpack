@@ -585,3 +585,68 @@ def test_package_default_max_file_size_is_8gib(tmp_path):
     py_packed = tmp_path / 'py-packed'
     mktpack.package(src, py_packed)
     assert mktpack.meta(py_packed)['max_file_size'] == str(8 * 1024**3)
+
+
+def test_remote_zip_resume(tmp_path):
+    source, packed = tmp_path / 'source', tmp_path / 'packed'
+    with init_loose_dataset(source) as db:
+        add_mkp(source, db, 'kline', 'AAA', 20240101, [ms('2024-01-01')], ['1.5'])
+    mktpack.package(source, packed)
+    snapshot = tmp_path / 'snapshot.Zip'
+    meta = {'init': True, 'from': [], 'to': 'v1'}
+    size, sha = make_release_zip(snapshot, meta, packed)
+    body = snapshot.read_bytes()
+    split = size // 2
+    requests = []
+
+    class Handler(SimpleHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == '/manifest.json':
+                package = dict(meta, url='snapshot.Zip?token=manifest', size=size, sha256=sha)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(dict(latest='v1', packages=[package])).encode())
+                return
+            requests.append((self.path, self.headers.get('Range'), self.headers.get('If-Range')))
+            if len(requests) == 2 and mode == 'restart':
+                self.send_error(403)
+                return
+            partial = 'Range' in self.headers and mode != 'ignore'
+            self.send_response(206 if partial else 200)
+            if partial:
+                offset = 0 if mode == 'bad_range' else split
+                self.send_header('Content-Range', f'bytes {offset}-{size - 1}/{size}')
+            if mode != 'manifest':
+                self.send_header('ETag', '"one"')
+            self.send_header('Content-Length', str(size - split if partial else size))
+            self.end_headers()
+            if len(requests) == 1:
+                self.wfile.write(body[:split] if mode != 'ignore' else bytes(split))
+            else:
+                self.wfile.write(body[split:] if partial else body)
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f'http://127.0.0.1:{server.server_port}'
+        try:
+            for mode in ('restart', 'ignore', 'bad_range', 'manifest'):
+                requests.clear()
+                target = tmp_path / mode
+                url = base + '/snapshot.Zip?token=new%2Bvalue#fragment'
+                if mode == 'restart':
+                    cli(target, 'merge', base + '/snapshot.Zip?token=old', error='403')
+                    assert not target.exists()
+                if mode == 'manifest':
+                    url = base + '/manifest.json'
+                assert cli(target, 'merge', url)['version'] == 'v1'
+                assert requests[0][1:] == (None, None)
+                path = '/snapshot.Zip?token=' + ('manifest' if mode == 'manifest' else 'new%2Bvalue')
+                if mode == 'bad_range':
+                    assert requests[-1] == (path, None, None)
+                    assert requests[-2][1] == f'bytes={split}-'
+                else:
+                    assert requests[-1] == (path, f'bytes={split}-', None if mode == 'manifest' else '"one"')
+                assert not list(tmp_path.glob('.mkt-*'))
+                check_ok(target)
+        finally:
+            server.shutdown()

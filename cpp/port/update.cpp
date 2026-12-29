@@ -2,6 +2,7 @@
 #include <mktpack/binance.hpp>
 #include "archive_reader.hpp"
 #include <algorithm>
+#include <mbedtls/sha256.h>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
@@ -346,6 +347,38 @@ Json apply_single_zip(const fs::path& target, const fs::path& zip_path,
     return step;
 }
 
+// 断点放在目标目录旁，避免影响空目录初始化。签名参数变化时由 If-Range 确认对象。
+fs::path download_dir(const fs::path& target, const std::string& url) {
+    auto root = fs::absolute(target).lexically_normal();
+    if (!root.has_filename()) root = root.parent_path();
+    const auto key = utf8_string(root) + "\n" + url.substr(0, url.find_first_of("?#"));
+    unsigned char digest[32];
+    mbedtls_sha256(reinterpret_cast<const unsigned char*>(key.data()), key.size(), digest, 0);
+    std::string name = ".mkt-download-";
+    for (int i = 0; i < 16; ++i) {
+        constexpr char hex[] = "0123456789abcdef";
+        name += hex[digest[i] >> 4];
+        name += hex[digest[i] & 15];
+    }
+    return root.parent_path() / name;
+}
+
+struct DownloadedZip {
+    TempDir dir;
+    fs::path path;
+
+    DownloadedZip(const fs::path& cache, const std::string& url, const std::string& sha = {})
+        : dir(".mkt-ready", cache.parent_path()), path(dir.path / "package.zip") {
+        const auto partial = cache / "package.part";
+        const auto actual = http_download(url, partial, {}, sha);
+        fs::rename(partial, path);
+        fs::remove(cache);
+        if (!sha.empty() && actual != sha)
+            throw std::runtime_error("下载校验失败（SHA256 不匹配）：" + url.substr(0, url.find_first_of("?#")) +
+                                     " 期望 " + sha + " 实际 " + actual);
+    }
+};
+
 bool needs_init(const fs::path& target) {
     if (!fs::exists(target)) return true;
     if (!fs::is_directory(target) || fs::exists(target / "mkt.sqlite")) return false;
@@ -417,7 +450,13 @@ Json merge_zips(const fs::path& target,
 Json merge_remote(const fs::path& target,
                   const std::string& url,
                   const Options& options) {
-    if (options.progress) options.progress("获取清单 " + url);
+    const auto address = url.substr(0, url.find_first_of("?#"));
+    if (to_lower_ascii(address).ends_with(".zip")) {
+        if (options.progress) options.progress("下载 " + address);
+        const DownloadedZip zip(download_dir(target, url), url);
+        return merge_zips(target, {zip.path}, options);
+    }
+    if (options.progress) options.progress("获取清单 " + address);
     const auto manifest = Json::parse(binance::http_get(url));
     if (!manifest.is_object() || !manifest.contains("packages") || !manifest.at("packages").is_array())
         throw std::runtime_error("manifest.json 格式无效：缺少 packages 数组");
@@ -452,33 +491,26 @@ Json merge_remote(const fs::path& target,
         };
     }
 
-    TempDir dl_dir("mktpack-download");
     Json applied = Json::array();
     Json warnings = Json::array();
     for (size_t step_i = 0; step_i < plan.size(); ++step_i) {
         const auto& edge = edges[plan[step_i]];
-        const auto local_zip = dl_dir.path / ("pkg-" + std::to_string(step_i) + ".zip");
+        const auto address = edge.url.substr(0, edge.url.find_first_of("?#"));
         if (options.progress)
-            options.progress("下载 (" + std::to_string(step_i + 1) + "/" + std::to_string(plan.size()) + ") " + edge.url);
-        const auto actual_sha = http_download(edge.url, local_zip);
-        if (!edge.sha256.empty() && actual_sha != edge.sha256) {
-            throw std::runtime_error("下载校验失败（SHA256 不匹配）：" + edge.url +
-                                     " 期望 " + edge.sha256 + " 实际 " + actual_sha);
-        }
-        const auto meta = read_zip_meta(local_zip);
+            options.progress("下载 (" + std::to_string(step_i + 1) + "/" + std::to_string(plan.size()) + ") " + address);
+        const DownloadedZip zip(download_dir(target, edge.url), edge.url, edge.sha256);
+        const auto meta = read_zip_meta(zip.path);
         if (meta.at("to").get<std::string>() != edge.to) {
-            throw std::runtime_error("ZIP 内 meta.json 版本与 manifest 不一致：" + edge.url);
+            throw std::runtime_error("ZIP 内 meta.json 版本与 manifest 不一致：" + address);
         }
         if (meta.value("init", false) != edge.init)
-            throw std::runtime_error("ZIP 内 init 标记与 manifest 不一致：" + edge.url);
-        auto step = apply_single_zip(target, local_zip, meta, cur, options);
+            throw std::runtime_error("ZIP 内 init 标记与 manifest 不一致：" + address);
+        auto step = apply_single_zip(target, zip.path, meta, cur, options);
         if (step.contains("merge") && step["merge"].contains("warnings")) {
             for (const auto& w : step["merge"]["warnings"]) warnings.push_back(w);
         }
         cur = edge.to;
         applied.push_back(std::move(step));
-        std::error_code ec;
-        fs::remove(local_zip, ec);
     }
 
     return {

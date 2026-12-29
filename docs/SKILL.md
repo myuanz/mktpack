@@ -131,12 +131,13 @@ mkt --root data/binance symbols kline --start 2026-01-01 --end 2026-02-01
 # 将散文件或已有打包目录重打包到空目录，大小上限仅约束 mkt.data.N
 mkt --root data/binance package packaged-data --max-file-size 8GiB --groups kline --symbols BTCUSDT --start 2026-01-01 --end 2026-02-01 --jobs 4
 
-# 通过本地发布 zip 或远端 manifest.json 文件增量升级数据集
+# 通过本地 ZIP、远端 ZIP 或 manifest.json 初始化或升级，中断后重跑可续传
 mkt --root packaged-data merge 2026.11.27_to_2026.11.28.zip
 mkt --root packaged-data merge https://bucket.example.com/ctp-futures/manifest.json
 
 # merge 也可从空目录开始，用于首次展开数据
 mkt --root /path/to/empty-dir merge null_to_2026.11.28.zip
+mkt --root data merge https://bucket.example.com/opt/snapshot.zip
 
 # 归档热卷（--before 之前的数据封存进冷卷，其余留在不限大小的 hot.data）
 mkt --root packaged-data compact --before 2026-01-01

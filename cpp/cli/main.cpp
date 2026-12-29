@@ -123,11 +123,11 @@ int main(int argc, char** argv) {
     packing->add_option("--symbols",package_options.symbols)->expected(-1);
     packing->add_option("--start",package_start);
     packing->add_option("--end",package_end);
-    auto merging=app.add_subcommand("merge","通过本地发布 ZIP 或远端 manifest.json 初始化或升级数据集");
+    auto merging=app.add_subcommand("merge","通过本地或远端 ZIP、远端 manifest.json 初始化或升级数据集");
     std::vector<std::string> merge_sources;
     std::string merge_target_version;
     mktpack::MergeOptions merge_options;
-    merging->add_option("sources",merge_sources,"一个或多个本地 .zip 更新包，或指向 manifest.json 的 http(s):// 文件地址")->required()->expected(-1);
+    merging->add_option("sources",merge_sources,"一个或多个本地 .zip 更新包，或指向 ZIP 或 manifest.json 的 http(s):// 文件地址")->required()->expected(-1);
     merging->add_option("--groups",merge_options.groups,"仅合并指定数据组")->expected(-1);
     merging->add_option("--symbols",merge_options.symbols,"仅合并指定品种")->expected(-1);
     merging->add_option("--target-version",merge_target_version,"指定升级目标版本（默认 latest）");
@@ -203,7 +203,7 @@ int main(int argc, char** argv) {
                 mktpack::update::Options opts{merge_options,merge_target_version,[](const auto& m){std::cerr<<m<<"\n";}};
                 result=mktpack::update::merge_zips(target,zips,opts);
             } else {
-                throw std::runtime_error("mkt merge 仅支持本地 .zip 更新包或指向 manifest.json 的 http(s):// 地址");
+                throw std::runtime_error("mkt merge 仅支持本地 .zip 更新包或指向 ZIP 或 manifest.json 的 http(s):// 地址");
             }
             if (result.contains("warnings"))
                 for (const auto& warning:result.at("warnings")) std::cerr<<"警告："<<warning.get<std::string>()<<"\n";
