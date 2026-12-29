@@ -69,6 +69,7 @@ int main(int argc, char** argv) {
     ConsoleUtf8 console_utf8;
 #endif
     CLI::App app{"MktPack"};
+    app.set_version_flag("-v,--version","mkt " MKTPACK_VERSION,"显示版本号");
     std::string root=".", file, start="2024-01-01", end, cache;
     mktpack::binance::Options options;
     app.add_option("--root", root, "数据集目录或 mkt.sqlite 索引路径（默认当前目录）");
