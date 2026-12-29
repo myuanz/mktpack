@@ -156,7 +156,7 @@ void book_defaults() {
             time {return time} a {return a} b {return b} c {return c} d {return d} p {return p}
             keys = [a,b,a,c,d]
             nexts = [y,c,d,p]
-            tick = 1
+            tick = trunc(1 / 10000, scaleof(p))
         )";
         auto verify = [&](const std::string& body, bool recursive) {
             Encoding e{prefix + body};
@@ -185,7 +185,8 @@ void book_defaults() {
                  "get(nexts',find(keys',p),p')",
                  "get(nexts',find_nonzero(keys',p),a)",
                  "get(nexts',find(keys',p),-2)",
-                 "p+(a-(b+get(nexts',find(keys',p),p+tick)))"})
+                 "p+(a-(b+get(nexts',find(keys',p),p+trunc(-7/30000,scaleof(p)))))",
+                 "get(nexts',find_nonzero(keys',p),p-trunc(9223372036854775807/9223372036854775806,scaleof(p)))"})
             verify("y {return y} x {return x-(" + prediction + ")}", false);
         verify(R"(
             x {return x-get(nexts',find_nonzero(keys',p),p+tick)}
@@ -208,6 +209,7 @@ void arithmetic() {
         deep {return deep - b' - a}
         q1 {return q1 - min(get([v],find_nonzero([p1],p1),a+1),a)}
         q2 {return q2 - get([v],find([a],a),(a*a*a)/3)}
+        p {return p - min(trunc(9223372036854775807/3,3),0)}
     )"};
     for (auto budget : {SearchBudget::Fast, SearchBudget::Balanced, SearchBudget::Exhaustive}) {
         encoding.budget = budget;

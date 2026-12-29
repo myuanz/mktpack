@@ -96,13 +96,21 @@ class Lowering {
         }
     }
 
-    void quotient(const Node& divide, std::size_t history, std::size_t result_scale) {
+    void quotient(const Node& divide, std::size_t history, std::size_t result_scale, bool exact) {
         const auto numerator = divide.args.front();
+        const auto divisor = node(divide.args[1]).literal;
+        if (node(numerator).op == Op::Literal) {
+            // 在本块尺度上直接取商，价位常量不需要逐行乘除和溢出检查。
+            const auto value = __int128(node(numerator).literal) * power10(result_scale) / divisor;
+            if (exact && (value < INT64_MIN || value > INT64_MAX)) throw Unsupported{};
+            constant(static_cast<std::int64_t>(value));
+            return;
+        }
         const auto input_scale = scale(numerator);
         expression(numerator, history, true);
         if (result_scale > input_scale) align(input_scale, result_scale, true);
         emit(Code::Divide);
-        args.push_back(node(divide.args[1]).literal);
+        args.push_back(divisor);
         vectorize = false;
         if (result_scale < input_scale) align(input_scale, result_scale, true);
     }
@@ -178,7 +186,7 @@ class Lowering {
                 expression(n.args[1], history, exact);
                 arithmetic(Code::Mul, exact);
                 break;
-            case Op::Divide: quotient(n, history, n.type.scale); break;
+            case Op::Divide: quotient(n, history, n.type.scale, exact); break;
             case Op::Min:
             case Op::Max:
                 operand(n.args[0], true);
@@ -189,7 +197,7 @@ class Lowering {
                 auto child = n.args.front();
                 auto chosen = child;
                 while (node(chosen).op == Op::Minimize) chosen = plan.choices_.require(chosen);
-                if (node(chosen).op == Op::Divide) quotient(node(chosen), history, n.type.scale);
+                if (node(chosen).op == Op::Divide) quotient(node(chosen), history, n.type.scale, exact);
                 else operand(child, exact || scale(child) > n.type.scale);
                 break;
             }
