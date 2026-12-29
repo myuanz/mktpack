@@ -98,6 +98,7 @@ bool matches_from(const Json& from_spec, const std::optional<std::string>& curre
 struct PackageEdge {
     std::string to;
     Json from = "*";
+    bool init = false;
     uint64_t weight = 1;
     std::string url;
     std::string sha256;
@@ -108,7 +109,7 @@ struct PackageEdge {
 // 从当前版本规划到目标版本（或离线最长可达终点）的最优升级路径（按总字节数/步数最小）。
 std::vector<size_t> plan_path(const std::optional<std::string>& current,
                               const std::vector<PackageEdge>& edges,
-                              const std::string& target_version) {
+                              const std::string& target_version, bool initialize) {
     using Node = std::optional<std::string>;
     auto key_of = [](const Node& n) -> std::string {
         return n ? ("v:" + *n) : std::string("null");
@@ -124,7 +125,7 @@ std::vector<size_t> plan_path(const std::optional<std::string>& current,
     using QItem = std::pair<uint64_t, std::string>;
     std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> pq;
 
-    const std::string start_key = key_of(current);
+    const std::string start_key = initialize ? "empty" : key_of(current);
     dist[start_key] = 0;
     nodes[start_key] = current;
     pq.push({0, start_key});
@@ -138,7 +139,8 @@ std::vector<size_t> plan_path(const std::optional<std::string>& current,
         for (size_t i = 0; i < edges.size(); ++i) {
             const auto& e = edges[i];
             if (u_ver && *u_ver == e.to) continue;
-            if (!matches_from(e.from, u_ver)) continue;
+            if (e.init != (u_key == "empty")) continue;
+            if (!e.init && !matches_from(e.from, u_ver)) continue;
             const Node v_ver = e.to;
             const std::string v_key = key_of(v_ver);
             const uint64_t nd = d + std::max<uint64_t>(1, e.weight);
@@ -151,6 +153,8 @@ std::vector<size_t> plan_path(const std::optional<std::string>& current,
         }
     }
 
+    if (initialize && dist.size() == 1)
+        throw std::runtime_error("空目录需要标记 init: true 的全量包");
     std::string end_key;
     if (!target_version.empty()) {
         end_key = "v:" + target_version;
@@ -166,7 +170,7 @@ std::vector<size_t> plan_path(const std::optional<std::string>& current,
             const auto& ver = *nodes.at(k);
             bool has_out = false;
             for (const auto& e : edges) {
-                if (e.to != ver && matches_from(e.from, nodes.at(k))) {
+                if (!e.init && e.to != ver && matches_from(e.from, nodes.at(k))) {
                     has_out = true;
                     break;
                 }
@@ -251,9 +255,9 @@ void run_update_script(const fs::path& script_path, const fs::path& target,
 
 struct TempDir {
     fs::path path;
-    explicit TempDir(const std::string& prefix) {
+    explicit TempDir(const std::string& prefix, const fs::path& parent = fs::temp_directory_path()) {
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        path = fs::temp_directory_path() / (prefix + "-" + std::to_string(stamp));
+        path = parent / (prefix + "-" + std::to_string(stamp));
         fs::create_directories(path);
     }
     ~TempDir() {
@@ -262,9 +266,43 @@ struct TempDir {
     }
 };
 
+Json install_snapshot(const fs::path& target, const fs::path& zip_path,
+                      const Json& meta, const Options& options) {
+    const auto to_ver = meta.at("to").get<std::string>();
+    if (fs::exists(target) && (!fs::is_directory(target) || !fs::is_empty(target)))
+        throw std::runtime_error("初始化需要空目录：" + target.string());
+    if (meta.contains("script") && !meta.at("script").empty())
+        throw std::runtime_error("初始化包应直接提供全量数据，不能指定升级脚本");
+    if (options.progress) options.progress("初始化数据集 → " + to_ver);
+    TempDir tmp(".mkt-init", target);
+    extract_zip(zip_path, tmp.path);
+    auto data = tmp.path / "data";
+    if (!fs::is_regular_file(data / "mkt.sqlite"))
+        throw std::runtime_error("初始化包中未找到 data/mkt.sqlite：" + zip_path.string());
+    if (!options.merge.groups.empty() || !options.merge.symbols.empty()) {
+        PackageOptions filter;
+        filter.groups = options.merge.groups;
+        filter.symbols = options.merge.symbols;
+        filter.progress = options.merge.progress;
+        package(data, tmp.path / "filtered", filter);
+        data = tmp.path / "filtered";
+    } else {
+        describe(data); // 在写入版本前确认索引可读
+    }
+    set_dataset_meta(data, "version", to_ver);
+    // 同一文件系统内移动分卷，最后发布索引。
+    for (const auto& entry : fs::directory_iterator(data)) {
+        const auto name = entry.path().filename();
+        if (name != "mkt.sqlite") fs::rename(entry.path(), target / name);
+    }
+    fs::rename(data / "mkt.sqlite", target / "mkt.sqlite");
+    return {{"mode", "init"}, {"to", to_ver}, {"package", zip_path.filename().string()}};
+}
+
 Json apply_single_zip(const fs::path& target, const fs::path& zip_path,
                       const Json& meta, const std::optional<std::string>& current_ver,
                       const Options& options) {
+    if (meta.value("init", false)) return install_snapshot(target, zip_path, meta, options);
     const std::string to_ver = meta.at("to").get<std::string>();
     const Json from_spec = meta.contains("from") ? meta.at("from") : Json("*");
     if (!matches_from(from_spec, current_ver)) {
@@ -308,6 +346,13 @@ Json apply_single_zip(const fs::path& target, const fs::path& zip_path,
     return step;
 }
 
+bool needs_init(const fs::path& target) {
+    if (!fs::exists(target)) return true;
+    if (!fs::is_directory(target) || fs::exists(target / "mkt.sqlite")) return false;
+    if (fs::is_empty(target)) return true;
+    throw std::runtime_error("目标目录非空且没有 mkt.sqlite：" + target.string());
+}
+
 std::optional<std::string> current_version_of(const fs::path& target) {
     const auto meta = dataset_meta(target);
     if (meta.contains("version") && meta.at("version").is_string() && !meta.at("version").get<std::string>().empty())
@@ -328,6 +373,7 @@ Json merge_zips(const fs::path& target,
         auto meta = read_zip_meta(p);
         PackageEdge edge;
         edge.to = meta.at("to").get<std::string>();
+        edge.init = meta.value("init", false);
         edge.from = meta.contains("from") ? meta.at("from") : Json("*");
         std::error_code ec;
         const auto sz = fs::file_size(p, ec);
@@ -337,8 +383,9 @@ Json merge_zips(const fs::path& target,
         edges.push_back(std::move(edge));
     }
 
-    auto cur = current_version_of(target);
-    const auto plan = plan_path(cur, edges, options.target_version);
+    const bool initialize = needs_init(target);
+    auto cur = initialize ? std::nullopt : current_version_of(target);
+    const auto plan = plan_path(cur, edges, options.target_version, initialize);
     if (plan.empty()) {
         return {
             {"status", "up_to_date"},
@@ -385,6 +432,7 @@ Json merge_remote(const fs::path& target,
         if (!item.is_object() || !item.contains("to") || !item.contains("url")) continue;
         PackageEdge edge;
         edge.to = item.at("to").get<std::string>();
+        edge.init = item.value("init", false);
         edge.from = item.contains("from") ? item.at("from") : Json("*");
         edge.url = resolve_url(url, item.at("url").get<std::string>());
         edge.weight = item.value("size", uint64_t(1));
@@ -392,8 +440,9 @@ Json merge_remote(const fs::path& target,
         edges.push_back(std::move(edge));
     }
 
-    auto cur = current_version_of(target);
-    const auto plan = plan_path(cur, edges, target_ver);
+    const bool initialize = needs_init(target);
+    auto cur = initialize ? std::nullopt : current_version_of(target);
+    const auto plan = plan_path(cur, edges, target_ver, initialize);
     if (plan.empty()) {
         return {
             {"status", "up_to_date"},
@@ -420,6 +469,8 @@ Json merge_remote(const fs::path& target,
         if (meta.at("to").get<std::string>() != edge.to) {
             throw std::runtime_error("ZIP 内 meta.json 版本与 manifest 不一致：" + edge.url);
         }
+        if (meta.value("init", false) != edge.init)
+            throw std::runtime_error("ZIP 内 init 标记与 manifest 不一致：" + edge.url);
         auto step = apply_single_zip(target, local_zip, meta, cur, options);
         if (step.contains("merge") && step["merge"].contains("warnings")) {
             for (const auto& w : step["merge"]["warnings"]) warnings.push_back(w);

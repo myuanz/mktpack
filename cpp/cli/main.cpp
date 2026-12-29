@@ -116,7 +116,7 @@ int main(int argc, char** argv) {
     packing->add_option("--symbols",package_options.symbols)->expected(-1);
     packing->add_option("--start",package_start);
     packing->add_option("--end",package_end);
-    auto merging=app.add_subcommand("merge","通过本地发布 ZIP 或远端 manifest.json 升级数据集");
+    auto merging=app.add_subcommand("merge","通过本地发布 ZIP 或远端 manifest.json 初始化或升级数据集");
     std::vector<std::string> merge_sources;
     std::string merge_target_version;
     mktpack::MergeOptions merge_options;

@@ -348,6 +348,47 @@ def test_merge_zip_members(tmp_path):
     assert mktpack.meta(root)['version'] == 'v1'
 
 
+def test_merge_init(tmp_path):
+    source, packed = tmp_path / 'source', tmp_path / 'packed'
+    with init_loose_dataset(source) as db:
+        for symbol in ['AAA', 'BBB']:
+            add_mkp(source, db, 'kline', symbol, 20240101, [ms('2024-01-01')], ['1.5'])
+    mktpack.package(source, packed)
+    mktpack.set_meta(packed, 'origin', 'snapshot')
+    snapshot, delta = tmp_path / 'init.zip', tmp_path / 'delta.zip'
+    make_release_zip(snapshot, {'init': True, 'to': 'v1'}, packed)
+    make_release_zip(delta, {'from': None, 'to': 'v2'}, source)
+
+    target = tmp_path / 'empty'
+    target.mkdir()
+    cli(target, 'merge', delta, error='init: true')
+    assert not list(target.iterdir())
+    broken = tmp_path / 'broken.zip'
+    with zipfile.ZipFile(broken, 'w') as z:
+        z.writestr('meta.json', json.dumps({'init': True, 'to': 'v1'}))
+        z.writestr('data/mkt.sqlite', b'')
+    cli(target, 'merge', broken, error='__group__')
+    assert not list(target.iterdir())
+    result = mktpack.merge_zips(target, [delta, snapshot])
+    assert [step['mode'] for step in result['applied']] == ['init']
+    assert mktpack.meta(target)['origin'] == 'snapshot'
+    assert mktpack.meta(target)['version'] == 'v1'
+    assert mktpack.open(target)['kline'].read().equals(mktpack.open(packed)['kline'].read())
+    assert cli(target, 'merge', snapshot)['status'] == 'up_to_date'
+    check_ok(target)
+
+    filtered = tmp_path / 'filtered'
+    mktpack.merge_zips(filtered, [snapshot], symbols=['AAA'])
+    assert mktpack.open(filtered)['kline'].read()['symbol'].to_pylist() == ['AAA']
+    check_ok(filtered)
+
+    occupied = tmp_path / 'occupied'
+    occupied.mkdir()
+    (occupied / 'keep').write_text('keep')
+    cli(occupied, 'merge', snapshot, error='目标目录非空')
+    assert (occupied / 'keep').read_text() == 'keep'
+
+
 def test_merge_zips_scripts_and_remote_manifest(tmp_path):
     # 准备 3 个版本的增量数据
     base_loose = tmp_path / 'base-loose'
@@ -378,6 +419,8 @@ def test_merge_zips_scripts_and_remote_manifest(tmp_path):
 
     dist_dir = tmp_path / 's3-dist'
     dist_dir.mkdir()
+    init = {'init': True, 'from': [], 'to': '2026.11.26'}
+    size, sha = make_release_zip(dist_dir / 'init.zip', init, target)
     # 包 1：允许从无版本(null)升级到 2026.11.27，纯数据包（无脚本）
     s1, h1 = make_release_zip(dist_dir / 'v1.zip', {'from': [None, '2026.11.26'], 'to': '2026.11.27'}, data_dir=d1)
     # 包 2：从 2026.11.27 升级到 2026.11.28，显式声明 script 执行自定义脚本
@@ -423,6 +466,7 @@ def test_merge_zips_scripts_and_remote_manifest(tmp_path):
             {'from': None, 'to': '2026.11.28', 'url': 'v12.zip', 'size': s12, 'sha256': h12},
         ],
     }
+    manifest['packages'].append(dict(init, url='init.zip', size=size, sha256=sha))
     (dist_dir / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
 
     handler = functools.partial(SimpleHTTPRequestHandler, directory=str(dist_dir))
@@ -441,6 +485,13 @@ def test_merge_zips_scripts_and_remote_manifest(tmp_path):
         # 再次拉取应 up_to_date
         assert cli(remote_target, 'merge', manifest_url, env=env)['status'] == 'up_to_date'
 
+        fresh = tmp_path / 'fresh'
+        res = cli(fresh, 'merge', manifest_url, env=env)
+        assert [step['mode'] for step in res['applied']] == ['init', 'merge', 'script']
+        assert mktpack.open(fresh)['kline'].read()['value'].to_pylist() == [100.0, 101.5, 102.5]
+        assert cli(fresh, 'merge', manifest_url)['status'] == 'up_to_date'
+        check_ok(fresh)
+
         # 篡改 SHA256 应拒绝安装
         bad_target = tmp_path / 'bad-sha-client'
         mktpack.package(base_loose, bad_target, max_file_size=1024 * 1024)
@@ -451,6 +502,12 @@ def test_merge_zips_scripts_and_remote_manifest(tmp_path):
         (dist_dir / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
         cli(bad_target, 'merge', manifest_url, error='SHA256 不匹配', env=env)
         assert 'version' not in mktpack.meta(bad_target)
+
+        invalid = tmp_path / 'invalid'
+        manifest['packages'] = [dict(manifest['packages'][2], init=True, sha256=h12)]
+        (dist_dir / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        cli(invalid, 'merge', manifest_url, error='init 标记与 manifest 不一致')
+        assert not invalid.exists()
     finally:
         server.shutdown()
         server.server_close()
