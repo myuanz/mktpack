@@ -63,6 +63,29 @@ def test_custom_dsl_external_parameters(tmp_path):
     assert raw.info(path)["program"]["source"] == "x {return x}"
 
 
+def test_search_budget(tmp_path):
+    path = tmp_path / "budget.mkp"
+    source = "x {return minimize!(x, x-p, x-q)}"
+    x = [(i + 1) ** 3 for i in range(4096)]
+    # p 在四段样本上完全命中，q 在全块只失配四行
+    p = [v if i % 1280 < 256 else 0 for i, v in enumerate(x)]
+    q = [v if i % 1280 else 0 for i, v in enumerate(x)]
+    table = pa.table({"time": range(len(x)), "x": x, "p": p, "q": q})
+    raw.write(path, table, program=source)
+    default = path.read_bytes()
+    restored = raw.read(path)
+    for index, budget in enumerate(("fast", "balanced", "exhaustive")):
+        raw.write(path, restored, budget=budget)
+        header = raw.info(path)
+        assert header["program"]["source"] == source
+        assert next(c for c in header["columns"] if c["name"] == "x")["candidates"] == [index]
+        assert raw.read(path).equals(restored)
+        if budget == "balanced":
+            assert path.read_bytes() == default
+    with pytest.raises(ValueError, match="budget"):
+        raw.write(path, table, budget="unknown")
+
+
 def test_explicit_metadata(tmp_path):
     table = pa.table({"time": [1], "symbol": ["CU2610"]})
     path = tmp_path / "note.mkp"

@@ -162,10 +162,13 @@ NB_MODULE(_native, module) {
     auto raw=module.def_submodule("raw","单个 .mkp 文件的底层读写与头部检查接口。");
     raw.def("write", [](const fs::path& path,nb::handle source,nb::handle schema,
                        nb::handle metadata,bool lossy_taker,const std::optional<std::string>& program,
-                       nb::handle parameters) {
+                       nb::handle parameters,const std::string& budget) {
         auto spec=json_argument(schema);
         auto bindings=json_argument(parameters);
         mktpack::Encoding encoding;
+        if (budget=="fast") encoding.budget=mktpack::SearchBudget::Fast;
+        else if (budget=="exhaustive") encoding.budget=mktpack::SearchBudget::Exhaustive;
+        else if (budget!="balanced") throw nb::value_error("budget 必须是 fast、balanced 或 exhaustive");
         if (program) encoding.program=*program;
         else {
             nb::object attrs=source.attr("schema").attr("metadata");
@@ -194,7 +197,8 @@ NB_MODULE(_native, module) {
     },nb::arg("path"),nb::arg("table"),nb::kw_only(),nb::arg("schema")=nb::none(),
       nb::arg("metadata")=nb::none(),nb::arg("lossy_taker")=false,
       nb::arg("program")=nb::none(),nb::arg("parameters")=nb::none(),
-      "将 pyarrow.Table 写入单个 .mkp 文件。");
+      nb::arg("budget")="balanced",
+      "将 pyarrow.Table 写入单个 .mkp 文件。budget 控制本次编码搜索，支持 fast、balanced 和 exhaustive。");
     raw.def("read", [](const fs::path& path) {
         mktpack::QueryResult result;
         std::string dsl;

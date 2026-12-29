@@ -1,5 +1,5 @@
 from os import PathLike
-from typing import Any
+from typing import Any, Literal
 
 from pyarrow import Table
 
@@ -15,5 +15,6 @@ def write(
     lossy_taker: bool = False,
     program: str | None = None,
     parameters: dict[str, dict[str, int]] | None = None,
+    budget: Literal["fast", "balanced", "exhaustive"] = "balanced",
 ) -> None: ...
 def info(path: _Path) -> dict[str, Any]: ...
