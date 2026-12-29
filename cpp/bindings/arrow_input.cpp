@@ -167,17 +167,15 @@ Table table_from_arrow(nb::handle table, Json schema, Json metadata) {
             continue;
         }
         if (result.columns.contains(name)) throw std::invalid_argument("重复列名：" + name);
-        const std::optional<int> target = schema.empty() ? std::nullopt :
-            std::optional<int>(schema.at(name).value("scale",0));
-        auto inferred = import_column(pa, types, std::move(column), target, result.columns[name]);
-        result.schema[name] = std::move(inferred);
+        std::optional<int> target;
+        if (auto spec = schema.find(name); spec != schema.end() && spec->contains("scale"))
+            target = spec->at("scale").get<int>();
+        result.schema[name] = import_column(pa, types, std::move(column), target, result.columns[name]);
     }
-    if (!schema.empty()) {
-        for (auto& [name, spec] : schema.items()) {
-            if (!result.columns.contains(name)) throw nb::key_error(name.c_str());
-            if (spec.contains("type") && spec["type"] == "decimal") spec["type"] = "real";
-        }
-        result.schema = std::move(schema);
+    for (auto& [name, spec] : schema.items()) {
+        if (!result.columns.contains(name)) throw nb::key_error(name.c_str());
+        if (spec.contains("type") && spec["type"] == "decimal") spec["type"] = "real";
+        result.schema.at(name).update(spec);
     }
     return result;
 }

@@ -140,6 +140,35 @@ def test_schema_rescale(tmp_path):
     assert raw.read(path)["value"][0].as_py() == 12345678901234.12
 
 
+def test_partial_schema(tmp_path):
+    path = tmp_path / "partial.mkp"
+    table = pa.table({
+        "time": pa.array([1, 2], type=pa.timestamp("ms", tz="UTC")),
+        "price": [Decimal("1.2300"), Decimal("2.3400")],
+        "base": [1, 2], "volume": [3, 4], "rate": [0.1, 0.2], "mark": [5, 6],
+    })
+    schema = {
+        "price": {"scale_group": "book"}, "base": {"scale_group": "book"},
+        "rate": {"scale": 3}, "mark": {"type": "decimal"},
+    }
+    raw.write(path, table, schema=schema, program="price {return price - base}")
+    header = raw.info(path)
+    columns = {c["name"]: c for c in header["columns"]}
+    for name in ("price", "base"):
+        assert columns[name]["scale_group"] == "book"
+        assert columns[name]["type"] == "real" and columns[name]["scale"] == 4
+    assert columns["volume"]["type"] == "integer" and columns["time"]["type"] == "timestamp"
+    assert columns["rate"]["type"] == "real" and columns["rate"]["scale"] == 3
+    assert columns["mark"]["type"] == "real" and columns["mark"]["scale"] == 0
+    restored = raw.read(path)
+    assert restored["price"].to_pylist() == [1.23, 2.34]
+    assert restored["base"].to_pylist() == [1.0, 2.0]
+    raw.write(path, restored)
+    assert raw.info(path) == header
+    with pytest.raises(KeyError, match="unknown"):
+        raw.write(path, table, schema={"unknown": {"scale": 2}})
+
+
 def test_mixed_ohlc_scales(tmp_path):
     path = tmp_path / "mixed.mkp"
     table = pa.table({
