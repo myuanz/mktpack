@@ -11,7 +11,7 @@ MktPack 是高压缩、高性能的金融时序数据存储格式（`.mkp`）与
 
 ```sh
 uv add mktpack
-# 或者直接从命令行 uvx -U --from mktpack mkt skill
+# 或者直接从命令行 uvx -U mktpack skill
 ```
 
 ## Python 读取接口
@@ -97,6 +97,8 @@ mktpack.import_ctp_ticks("data/cn_futures", "ctp-mirror", start="20260101", end=
 ```
 
 ## 原生 CLI（`mkt`）
+
+`mkt` 和 `mktpack` 同一个 cli. 
 
 全局参数 `--root <dir>` 指定数据集目录（默认当前目录 `.`）。
 

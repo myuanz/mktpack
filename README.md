@@ -11,7 +11,7 @@
 uv add mktpack
 ```
 
-需要 Python 3.12+。wheel 包含原生 `mkt` 命令。
+需要 Python 3.12+。wheel 提供 `mkt` 和 `mktpack` 两个等价命令，可直接运行 `uvx mktpack --help`。
 
 ## Python 读取接口
 
