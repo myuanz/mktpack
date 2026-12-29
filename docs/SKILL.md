@@ -11,6 +11,7 @@ MktPack 是高压缩、高性能的金融时序数据存储格式（`.mkp`）与
 
 ```sh
 uv add mktpack
+# 或者直接从命令行 uvx -U --from mktpack mkt skill
 ```
 
 ## Python 读取接口
@@ -44,14 +45,14 @@ table = kline.read(
     columns=["time", "close", "volume"],  # 建议显式投影，只解码请求列及预测依赖
 )
 
-# 国内期货 tick 读取示例（合约使用标准代码，不含交易所前缀）
+# 国内期货 tick 读取示例
 futures = mktpack.open("data/cn_futures")
 tick = futures["tick"]
 contracts = tick.symbols(start=20250101, end=20250110)
 
 ticks = tick.read(
     symbol="ZN2501",
-    start="2025-01-01T21:00:00+08:00",    # 支持带时区 ISO 字符串或 datetime（自动转 UTC）
+    start="2025-01-01T21:00:00+08:00",    # 支持带时区 ISO 字符串或 datetime
     end="2025-01-02T15:00:00+08:00",
     columns=[
         "time", "trading_day", "last_price", "volume", "open_interest",
@@ -64,12 +65,11 @@ ticks = tick.read(
 ```
 
 注意事项：
-- 返回 `pyarrow.Table`。时间戳为 `timestamp[ms, tz=UTC]`。
+- 返回时间戳为 `timestamp[ms, tz=UTC]`。
 - `start`/`end` 支持 `YYYYMMDD` 整数、UTC 毫秒整数、ISO 字符串、`date` 或 `datetime`；**无时区的 `datetime` 统一按 UTC 解释**，查询国内期货建议显式带 `+08:00`。
-- 结果按 `(symbol, time)` 稳定排序，空结果仍保留完整 schema。
+- 结果按 `(symbol, time)` 稳定排序。
 - 省略 `symbol`/`symbols` 时读取全部品种；省略 `start`/`end` 时不限时间范围。
-- 国内期货 `tick` 合约代码统一标准化为**全大写 + 4 位年月**（如 `RB2701`、`ZN2501`），不含交易所前缀且**严格区分大小写**（传小写如 `rb2701` 会返回空表）。
-- 国内期货 `tick` 包含 37 列（含五档买卖价量），`time` 为 UTC 毫秒、`trading_day` 为 `YYYYMMDD` 整数交易日，查询时按需传入 `columns` 可显著减少解码开销。
+- 查询时按需传入 `columns` 可显著减少解码开销。
 
 ### 3. 单文件调试与数据集维护接口
 
@@ -135,6 +135,9 @@ mkt --root data/binance package packaged-data --max-file-size 8GiB --groups klin
 mkt --root packaged-data merge 2026.11.27_to_2026.11.28.zip
 mkt --root packaged-data merge https://bucket.example.com/ctp-futures/manifest.json
 
+# merge 也可从空目录开始，用于首次展开数据
+mkt --root /path/to/empty-dir merge null_to_2026.11.28.zip
+
 # 归档热卷（--before 之前的数据封存进冷卷，其余留在不限大小的 hot.data）
 mkt --root packaged-data compact --before 2026-01-01
 
@@ -159,3 +162,6 @@ mkt skill --install ~/.agents/skills
 | 币安 | `funding_rate_settlement` | 时序 / SQLite | `time`, `funding_rate`, `interval_hours` |
 | 币安 | `exchangeinfo` | 普通表 / SQLite | 交易所与合约元信息（嵌套字段自动解析为 JSON 结构） |
 | 国内期货 | `tick` | 时序 / MKP（日文件/月年卷） | `time`, `trading_day`, `last_price`, OHLC, 涨跌停/结算参考价, `volume`, `turnover`, `open_interest`, 五档买卖价量 |
+| 国内期权 | `tick` | 时序 / MKP | `time`, `trading_day`, `last_price`, OHLC, 涨跌停/结算参考价, `volume`, `turnover`, `open_interest`, 股指期权一档、ETF 期权五档买卖价量 |
+
+期权查询的 `symbol` 使用股指期权标准合约代码（如 `IO2002-C-3600`）或 ETF 期权八位合约编码（如 `90005567`）。
